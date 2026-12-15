@@ -990,7 +990,8 @@ extension PlayerController: VLCMediaPlayerDelegate {
                 self.applyDelays(); self.applyVLCAspect()
                 if v.rate != self.rate { v.rate = self.rate }
             case .paused: self.engineReports(playing: false); self.isBuffering = false
-            case .buffering: if !v.isPlaying { self.isBuffering = true }
+            // VLCKit 3.x can report .buffering while it is actually playing: trust isPlaying.
+            case .buffering: if v.isPlaying { self.engineReports(playing: true); self.isBuffering = false } else { self.isBuffering = true }
             case .opening: self.isBuffering = true
             case .esAdded: self.refreshVLCTracks()
             case .ended: self.isPlaying = false; self.handleEnded()
@@ -1013,6 +1014,11 @@ extension PlayerController: VLCMediaPlayerDelegate {
             // Time is moving: VLC is playing even if its .playing state event was missed (keeps the play icon
             // and the PiP window's play/pause in sync).
             if v.isPlaying && !self.isPlaying { self.engineReports(playing: true) }
+            if self.pendingResume > 0 && !self.didResume && t > 0 {
+                self.didResume = true
+                let r = self.pendingResume
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { self.seek(to: r); self.showToast("Resumed at \(Fmt.time(r))") }
+            }
             if self.duration <= 0, let len = v.media?.length.intValue, len > 0 { self.duration = Double(len) / 1000 }
             if self.container.videoSize == .zero { let s = v.videoSize; if s.width > 0 { self.container.videoSize = s } }
             self.tickCommon()

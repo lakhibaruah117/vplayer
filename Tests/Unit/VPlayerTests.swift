@@ -678,6 +678,7 @@ final class BatchFixTests: XCTestCase {
         guard let url = Bundle.main.url(forResource: "bgtest", withExtension: "mkv") else { throw XCTSkip("no bgtest.mkv") }
         AppSettings.shared.vlcPiP = true
         AppSettings.shared.autoPiP = true
+        PlaybackStore.shared.save(position: 0, duration: 45, for: url) // no resume-seek in the middle of the test
         let c = PlayerController(request: PlaybackRequest(urls: [url], index: 0, forceEngine: .vlc))
         let w = hostWindow(c.container)
         c.start()
@@ -707,12 +708,12 @@ final class BatchFixTests: XCTestCase {
         let before = c.position
         c.pipSkip(CMTime(seconds: 10, preferredTimescale: 1))
         XCTAssertEqual(c.position, min(before + 10, c.duration - 0.5), accuracy: 1.0)
-        waitUntil(2) { false }
-        XCTAssertGreaterThan(c.vlc.map { Double($0.time.intValue) / 1000 } ?? 0, before + 5, "PiP skip must move VLC")
         c.pipSetPlaying(true)
         XCTAssertFalse(c.pipIsPaused)
         waitUntil(3) { c.vlc?.isPlaying == true }
         XCTAssertEqual(c.vlc?.isPlaying, true, "PiP play must resume VLC")
+        waitUntil(3) { (c.vlc.map { Double($0.time.intValue) / 1000 } ?? 0) > before + 5 }
+        XCTAssertGreaterThan(c.vlc.map { Double($0.time.intValue) / 1000 } ?? 0, before + 5, "PiP skip must move VLC")
         c.close(); w.isHidden = true
     }
 }
