@@ -76,6 +76,8 @@ final class PlayerContainerView: UIView {
         avLayer.frame = zr
         // VLC keeps aspect inside its drawable; the controller sets videoAspectRatio for forced modes.
         vlcView.frame = zr
+        // VLC's own render view lives inside the drawable; keep it matching after every layout change
+        for sub in vlcView.subviews where sub.frame != vlcView.bounds { sub.frame = vlcView.bounds }
         CATransaction.commit()
     }
 }
@@ -136,6 +138,13 @@ final class PlayerController: NSObject, ObservableObject {
     /// File URL PhotoKit handed back for a Photos asset (lets VLC take over if AVPlayer fails).
     private var photoFileURL: [URL: URL] = [:]
     let settings = AppSettings.shared
+    /// After a play/pause tap, engine callbacks that disagree are ignored briefly so the icon never flickers back.
+    private var intentUntil = Date.distantPast
+    private var intentPlaying = false
+    private func engineReports(playing: Bool) {
+        if Date() < intentUntil && playing != intentPlaying { return }
+        if isPlaying != playing { isPlaying = playing }
+    }
 
     var currentURL: URL? { playlist.indices.contains(index) ? playlist[index] : nil }
 
@@ -179,8 +188,8 @@ final class PlayerController: NSObject, ObservableObject {
         teardownEngines()
         index = i
         let url = playlist[i]
-        title = request.title ?? url.deletingPathExtension().lastPathComponent.removingPercentEncoding ?? url.lastPathComponent
-        if request.title != nil && playlist.count > 1 { title = url.deletingPathExtension().lastPathComponent }
+        title = request.title ?? LibraryStore.shared.displayName(for: url)
+        if request.title != nil && playlist.count > 1 { title = LibraryStore.shared.displayName(for: url) }
         position = 0; duration = PlaybackStore.shared.duration(url) ?? 0
         audioTracks = []; subtitleTracks = []; externalCues = []; externalCueText = nil; externalSubURLForVLC = nil
         abA = nil; abB = nil; errorMessage = nil; isBuffering = true; didResume = false
@@ -274,7 +283,8 @@ final class PlayerController: NSObject, ObservableObject {
         avOutput = out
         let p = AVPlayer(playerItem: item)
         p.allowsExternalPlayback = true
-        p.automaticallyWaitsToMinimizeStalling = true
+        // Local files: start/resume instantly instead of waiting to buffer.
+        p.automaticallyWaitsToMinimizeStalling = !((asset as? AVURLAsset)?.url.isFileURL ?? true)
         av = p
         container.avLayer.player = p
         avTimeObs = p.addPeriodicTimeObserver(forInterval: CMTime(seconds: 0.25, preferredTimescale: 600), queue: .main) { [weak self] t in
@@ -288,7 +298,8 @@ final class PlayerController: NSObject, ObservableObject {
         })
         avKVO.append(p.observe(\.timeControlStatus, options: [.new]) { [weak self] p, _ in
             DispatchQueue.main.async {
-                self?.isPlaying = p.timeControlStatus == .playing
+                // waiting-to-play still counts as "playing" for the button (the user asked to play)
+                self?.engineReports(playing: p.timeControlStatus != .paused)
                 self?.isBuffering = p.timeControlStatus == .waitingToPlayAtSpecifiedRate
                 self?.updateNowPlaying()
             }
@@ -395,15 +406,21 @@ final class PlayerController: NSObject, ObservableObject {
 
     // MARK: Transport
     func togglePlay() { isPlaying ? pause() : play() }
+    /// Instant: the icon flips first, then the engine is told directly on the main thread (no stop, no re-load).
     func play() {
-        if engine == .av { av?.playImmediately(atRate: rate) } else { vlc?.play(); vlc?.rate = rate }
+        intentPlaying = true; intentUntil = Date().addingTimeInterval(0.8)
         isPlaying = true
+        if engine == .av { av?.playImmediately(atRate: rate) }
+        else if let v = vlc { v.play(); if v.rate != rate { v.rate = rate } }
         updateNowPlaying()
     }
     func pause() {
-        if engine == .av { av?.pause() } else { vlc?.pause() }
+        intentPlaying = false; intentUntil = Date().addingTimeInterval(0.8)
         isPlaying = false
-        saveProgress(); updateNowPlaying()
+        if engine == .av { av?.pause() } else { vlc?.pause() }
+        updateNowPlaying()
+        // writing progress touches UserDefaults; do it after the tap is handled
+        DispatchQueue.main.async { [weak self] in self?.saveProgress() }
     }
     func seek(to t: Double) {
         let target = max(0, duration > 0 ? min(t, duration - 0.5) : t)
@@ -536,7 +553,18 @@ final class PlayerController: NSObject, ObservableObject {
         case .r43: aspectPtr = strdup("4:3"); v.videoAspectRatio = aspectPtr
         }
     }
-    func containerResized() { if aspect == .fill || aspect == .stretch { applyVLCAspect() } }
+    func containerResized() {
+        container.setNeedsLayout(); container.layoutIfNeeded()
+        if aspect == .fill || aspect == .stretch { applyVLCAspect() }
+        // VLC only redraws on a new frame: when paused, re-show the current frame at the new size.
+        if engine == .vlc, let v = vlc, !isPlaying, v.state == .paused, v.isSeekable {
+            let t = v.time
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in
+                guard let self, self.vlc === v, !self.isPlaying else { return }
+                v.time = t
+            }
+        }
+    }
 
     func switchEngine() {
         load(index: index, engineOverride: engine == .av ? .vlc : .av, keepPosition: true)
@@ -668,7 +696,7 @@ extension PlayerController: VLCMediaPlayerDelegate {
             guard let self, self.vlc === v else { return }
             switch v.state {
             case .playing:
-                self.isPlaying = true; self.isBuffering = false
+                self.engineReports(playing: true); self.isBuffering = false
                 self.refreshVLCTracks()
                 let size = v.videoSize
                 if size.width > 0 { self.container.videoSize = size }
@@ -680,7 +708,7 @@ extension PlayerController: VLCMediaPlayerDelegate {
                 }
                 self.applyDelays(); self.applyVLCAspect()
                 if v.rate != self.rate { v.rate = self.rate }
-            case .paused: self.isPlaying = false; self.isBuffering = false
+            case .paused: self.engineReports(playing: false); self.isBuffering = false
             case .buffering: if !v.isPlaying { self.isBuffering = true }
             case .opening: self.isBuffering = true
             case .esAdded: self.refreshVLCTracks()

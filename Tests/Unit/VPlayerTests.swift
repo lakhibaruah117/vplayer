@@ -422,3 +422,106 @@ final class LinkedAndStorageTests: XCTestCase {
         XCTAssertEqual(lib.storage.imported, withCopy.imported - 5000)
     }
 }
+
+// MARK: - This batch: display names, type filter, dedupe, Add videos sources, playlists, Terabox auth
+
+final class BatchFixTests: XCTestCase {
+    private func m(_ path: String, _ source: MediaSource = .linked, size: Int64 = 0, dur: Double? = nil, date: Date = Date(timeIntervalSince1970: 1_700_000_000)) -> MediaItem {
+        MediaItem(url: URL(fileURLWithPath: path), size: size, date: date, dateAdded: date, duration: dur, source: source)
+    }
+
+    func testUUIDNamesGetDateTitle() {
+        XCTAssertTrue(DisplayName.looksLikeID("0B0F4E90-02C1-4C5B-9A1E-3D2F1A2B3C4D"))
+        XCTAssertTrue(DisplayName.looksLikeID("0b0f4e90-02c1-4c5b-9a1e-3d2f1a2b3c4d_1"))
+        XCTAssertTrue(DisplayName.looksLikeID("a3f9c0d1e2b34c5d6e7f8a9b"))
+        XCTAssertFalse(DisplayName.looksLikeID("IMG_1234"))
+        XCTAssertFalse(DisplayName.looksLikeID("cid-memes ep 1"))
+        let d = Date(timeIntervalSince1970: 1_700_000_000)
+        let t = DisplayName.title(name: "0B0F4E90-02C1-4C5B-9A1E-3D2F1A2B3C4D", date: d)
+        XCTAssertTrue(t.hasPrefix("Video · "))
+        XCTAssertEqual(t, "Video · " + DisplayName.formatter.string(from: d))
+        XCTAssertEqual(DisplayName.title(name: "Holiday", date: d), "Holiday")
+        XCTAssertEqual(m("/tmp/0B0F4E90-02C1-4C5B-9A1E-3D2F1A2B3C4D.MOV").displayName, t)
+    }
+
+    func testTypeFilter() {
+        let items = [m("/t/a.mp4"), m("/t/b.mkv"), m("/t/c.MKV"), m("/t/d.mp3"), m("/t/e.m4a")]
+        XCTAssertEqual(TypeFilter().apply(items).count, 5)
+        XCTAssertEqual(TypeFilter(kind: .video).apply(items).count, 3)
+        XCTAssertEqual(TypeFilter(kind: .audio).apply(items).count, 2)
+        XCTAssertEqual(TypeFilter(kind: .all, formats: ["mkv"]).apply(items).count, 2)
+        XCTAssertEqual(TypeFilter(kind: .all, formats: ["mkv", "mp3"]).apply(items).count, 3)
+        let f = TypeFilter(kind: .video).availableFormats(in: items)
+        XCTAssertEqual(f.first?.ext, "mkv"); XCTAssertEqual(f.first?.count, 2)
+        XCTAssertFalse(f.contains { $0.ext == "mp3" })
+        XCTAssertNil(TypeFilter().label)
+        XCTAssertEqual(TypeFilter(kind: .all, formats: ["mkv"]).label, "MKV")
+        XCTAssertEqual(TypeFilter(kind: .audio).label, "Audio")
+        // persists per screen
+        let key = "test.\(UUID().uuidString)"
+        TypeFilter(kind: .video, formats: ["mp4"]).save(key)
+        XCTAssertEqual(TypeFilter.load(key), TypeFilter(kind: .video, formats: ["mp4"]))
+        XCTAssertEqual(TypeFilter.load("missing.\(UUID().uuidString)"), TypeFilter())
+    }
+
+    func testDedupeAcrossSources() {
+        let file = m("/t/cid-memes.mp4", .linked, size: 100, dur: 30)
+        let photo = MediaItem(url: PhotoURL.make(id: "X/L0/001", name: "cid-memes.MP4"), size: 100, date: .distantPast, dateAdded: .distantPast, duration: 30.4, source: .photos)
+        let other = m("/t/cid-memes.mkv", .linked, size: 999, dur: 30)
+        let out = LibraryQuery.dedupe([file, photo, other])
+        XCTAssertEqual(out.count, 2)
+        XCTAssertEqual(out.first?.source, .linked)
+    }
+
+    func testAddSourceTabs() {
+        let id = UUID()
+        let items = [m("/root/Downloads/a.mkv"), m("/root/Downloads/sub/b.mp4"), m("/root/Other/c.mp4"), m("/x/linked.mp4"),
+                     m(Paths.downloads.appendingPathComponent("d.mp4").path, .downloaded),
+                     MediaItem(url: PhotoURL.make(id: "P/L0/001", name: "IMG_1.MOV"), size: 0, date: .distantPast, dateAdded: .distantPast, duration: nil, source: .photos)]
+        let roots = [id: "/root/Downloads"]
+        XCTAssertEqual(AddSource.filter(items, .all, roots: roots, linkedFilePaths: []).count, 6)
+        XCTAssertEqual(AddSource.filter(items, .photos, roots: roots, linkedFilePaths: []).count, 1)
+        XCTAssertEqual(Set(AddSource.filter(items, .folder(id), roots: roots, linkedFilePaths: []).map(\.fileName)), ["a.mkv", "b.mp4"])
+        XCTAssertEqual(AddSource.filter(items, .linkedFiles, roots: roots, linkedFilePaths: ["/x/linked.mp4"]).map(\.fileName), ["linked.mp4"])
+        XCTAssertEqual(AddSource.filter(items, .inApp, roots: roots, linkedFilePaths: []).map(\.fileName), ["d.mp4"])
+        XCTAssertTrue(AddSource.filter(items, .folder(UUID()), roots: roots, linkedFilePaths: []).isEmpty)
+    }
+
+    func testAddToPlaylistReportsCountAndSkipsDuplicates() {
+        let lib = LibraryStore.shared
+        let p = lib.createPlaylist("Batch \(UUID().uuidString.prefix(4))")
+        let a = URL(fileURLWithPath: "/tmp/a.mp4"), b = PhotoURL.make(id: "Q/L0/001", name: "IMG_2.MOV")
+        XCTAssertEqual(lib.add([a, b], toPlaylist: p.id), 2)
+        XCTAssertEqual(lib.add([a], toPlaylist: p.id), 0)
+        let saved = lib.playlists.first { $0.id == p.id }!
+        XCTAssertTrue(lib.contains([a, b], inPlaylist: saved))
+        // Photos items persist by their PHAsset id and come back as the same URL
+        XCTAssertEqual(PhotoURL.id(of: lib.urls(of: saved)[1]), "Q/L0/001")
+        lib.deletePlaylist(p.id)
+    }
+
+    func testMediaFilesWalkIsRecursive() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("walk-\(UUID().uuidString)")
+        let sub = root.appendingPathComponent("a/b")
+        try FileManager.default.createDirectory(at: sub, withIntermediateDirectories: true)
+        for p in ["x.mkv", "a/y.mp4", "a/b/z.mp3", "a/b/readme.txt", ".hidden.mp4"] { try Data([0]).write(to: root.appendingPathComponent(p)) }
+        let names = Set(LibraryStore.mediaFiles(under: root).map(\.lastPathComponent))
+        XCTAssertEqual(names, ["x.mkv", "y.mp4", "z.mp3"])
+        try? FileManager.default.removeItem(at: root)
+    }
+
+    func testTeraboxAuthHostsAreNeverIntercepted() {
+        XCTAssertTrue(TeraboxModel.isAuthHost(URL(string: "https://accounts.google.com/o/oauth2/v2/auth?x=1")!))
+        XCTAssertTrue(TeraboxModel.isAuthHost(URL(string: "https://appleid.apple.com/auth/authorize")!))
+        XCTAssertFalse(TeraboxModel.isAuthHost(URL(string: "https://www.terabox.com/login")!))
+        XCTAssertTrue(TeraboxModel.isAllowedScheme("javascript"))
+        XCTAssertTrue(TeraboxModel.isAllowedScheme("about"))
+        XCTAssertFalse(TeraboxModel.isAllowedScheme("itms-apps"))
+        XCTAssertTrue(TeraboxModel.isTeraboxOrAuthDomain(".terabox.com"))
+        XCTAssertFalse(TeraboxModel.isTeraboxOrAuthDomain("example.com"))
+    }
+
+    func testOrientationLockDefaultsToPortraitAndLandscape() {
+        XCTAssertEqual(Orientation.lock, .allButUpsideDown)
+    }
+}

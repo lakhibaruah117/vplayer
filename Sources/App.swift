@@ -6,9 +6,11 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
         try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
         TestSupport.prepareIfNeeded()
         _ = DownloadManager.shared
+        Orientation.startObserving()
         return true
     }
-    func application(_ application: UIApplication, supportedInterfaceOrientationsFor window: UIWindow?) -> UIInterfaceOrientationMask { .allButUpsideDown }
+    /// Normally portrait + landscape; while the player forces fullscreen (or just left it) the mask is locked.
+    func application(_ application: UIApplication, supportedInterfaceOrientationsFor window: UIWindow?) -> UIInterfaceOrientationMask { Orientation.lock }
     func application(_ application: UIApplication, handleEventsForBackgroundURLSession identifier: String, completionHandler: @escaping () -> Void) {
         DownloadManager.backgroundCompletion = completionHandler
     }
@@ -51,6 +53,25 @@ enum TestSupport {
             }
         }
         _ = Paths.terabox; _ = Paths.downloads
+        if ProcessInfo.processInfo.arguments.contains("-auditSeed") {
+            // Mixed portrait / landscape / audio / UUID-named media for the layout-audit screenshots.
+            let audit = Paths.ensure(Paths.documents.appendingPathComponent("Audit Mix", isDirectory: true))
+            let files: [(String, String, String)] = [("portrait", "mp4", "portrait.mp4"), ("landscape_wide", "mp4", "landscape_wide.mp4"),
+                                                      ("song", "mp3", "song.mp3"), ("portrait", "mp4", "0B0F4E90-02C1-4C5B-9A1E-3D2F1A2B3C4D.mp4"),
+                                                      ("sample", "mkv", "A very long downloaded file name AQOV_haHVtXk9 1080p WEB-DL x264 episode 01.mkv")]
+            for (n, e, dst) in files {
+                if let src = Bundle.main.url(forResource: n, withExtension: e) {
+                    let d = audit.appendingPathComponent(dst)
+                    if !fm.fileExists(atPath: d.path) { try? fm.copyItem(at: src, to: d) }
+                }
+            }
+            let code = Paths.ensure(audit.appendingPathComponent("code-starter", isDirectory: true))
+            try? "x".write(to: code.appendingPathComponent("main.swift"), atomically: true, encoding: .utf8)
+            let lib = LibraryStore.shared
+            if !lib.playlists.contains(where: { $0.name == "Audit Mix" }) {
+                lib.createPlaylist("Audit Mix", with: ["portrait.mp4", "landscape_wide.mp4", "song.mp3"].map { audit.appendingPathComponent($0) })
+            }
+        }
         LibraryStore.shared.refresh()
     }
 }

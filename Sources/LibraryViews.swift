@@ -1,24 +1,52 @@
 import SwiftUI
 import UniformTypeIdentifiers
 
+/// Thumbnail that always fills exactly the frame its parent gives it (aspect-fill, clipped):
+/// portrait videos are cropped inside the box and never change the cell's size.
 struct ThumbView: View {
     let url: URL
     var cornerRadius: CGFloat = 10
     @State private var image: UIImage?
+    private var isAudio: Bool { MediaFormats.isAudio(url) }
     var body: some View {
-        ZStack {
-            LinearGradient(colors: [Color(white: 0.18), Color(white: 0.1)], startPoint: .topLeading, endPoint: .bottomTrailing)
-            if let image { Image(uiImage: image).resizable().scaledToFill() }
-            else { Image(systemName: MediaFormats.isAudio(url) ? "music.note" : (url.isPhotoAsset ? "photo" : (url.isFileURL ? "film" : "globe"))).font(.title2).foregroundColor(.white.opacity(0.35)) }
-        }
-        .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
-        .clipped()
-        .onAppear { load() }
-        .onChange(of: url) { _, _ in image = nil; load() }
+        Rectangle()
+            .fill(isAudio && image == nil
+                  ? AnyShapeStyle(LinearGradient(colors: [Color(red: 0.45, green: 0.2, blue: 0.75), Color(red: 0.95, green: 0.4, blue: 0.3)], startPoint: .topLeading, endPoint: .bottomTrailing))
+                  : AnyShapeStyle(LinearGradient(colors: [Color(white: 0.18), Color(white: 0.1)], startPoint: .topLeading, endPoint: .bottomTrailing)))
+            .overlay {
+                if let image {
+                    Image(uiImage: image).resizable().scaledToFill()
+                } else if isAudio {
+                    VStack(spacing: 4) {
+                        Image(systemName: "music.note").font(.system(size: 26, weight: .semibold))
+                        Text(url.pathExtension.uppercased()).font(.system(size: 10, weight: .heavy)).opacity(0.8)
+                    }.foregroundColor(.white.opacity(0.9))
+                } else {
+                    Image(systemName: url.isPhotoAsset ? "photo" : (url.isFileURL ? "film" : "globe")).font(.title2).foregroundColor(.white.opacity(0.35))
+                }
+            }
+            .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+            .contentShape(Rectangle())
+            .onAppear { load() }
+            .onChange(of: url) { _, _ in image = nil; load() }
     }
     private func load() {
         if let c = Thumbnails.shared.cached(url) { image = c; return }
         Thumbnails.shared.thumbnail(for: url) { img in image = img }
+    }
+}
+
+/// A fixed 16:9 thumbnail box with badges (duration, format, progress).
+struct ThumbBox: View {
+    let url: URL
+    var duration: Double? = nil
+    var cornerRadius: CGFloat = 10
+    var body: some View {
+        Color.clear
+            .aspectRatio(16 / 9, contentMode: .fit)
+            .overlay { ThumbView(url: url, cornerRadius: cornerRadius).id(url) }
+            .overlay { MediaBadges(url: url, duration: duration) }
+            .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
     }
 }
 
@@ -62,10 +90,11 @@ struct MediaActions: View {
     var playAll: (() -> Void)?
     @Binding var renaming: MediaItem?
     @Binding var moving: [URL]
+    @Binding var addRequest: PlaylistAddRequest?
     @EnvironmentObject var library: LibraryStore
     var body: some View {
         if let playAll { Button { playAll() } label: { Label("Play", systemImage: "play.fill") } }
-        AddToPlaylistMenu(urls: [item.url])
+        AddToPlaylistButton(urls: [item.url], request: $addRequest)
         if item.url.isFileURL {
             let isLinkedFile = library.linkedFileEntries.contains { library.url(for: $0)?.standardizedFileURL == item.url.standardizedFileURL }
             if !isLinkedFile { Button { renaming = item } label: { Label("Rename", systemImage: "pencil") } }
@@ -82,19 +111,6 @@ struct MediaActions: View {
     }
 }
 
-struct AddToPlaylistMenu: View {
-    let urls: [URL]
-    @EnvironmentObject var library: LibraryStore
-    var body: some View {
-        Menu {
-            Button { library.createPlaylist("", with: urls) } label: { Label("New playlist", systemImage: "plus") }
-            ForEach(library.playlists) { p in
-                Button(p.name) { library.add(urls, toPlaylist: p.id) }
-            }
-        } label: { Label("Add to playlist", systemImage: "text.badge.plus") }
-    }
-}
-
 struct MediaCollection: View {
     let items: [MediaItem]
     let grid: Bool
@@ -105,18 +121,19 @@ struct MediaCollection: View {
     @State private var renaming: MediaItem?
     @State private var renameText = ""
     @State private var moving: [URL] = []
+    @State private var addRequest: PlaylistAddRequest?
 
     var body: some View {
         Group {
             if grid {
-                LazyVGrid(columns: [GridItem(.adaptive(minimum: 160), spacing: 12)], spacing: 16) {
+                LazyVGrid(columns: Self.gridColumns(), alignment: .leading, spacing: 16) {
                     ForEach(Array(items.enumerated()), id: \.element.id) { i, item in
                         cell(item, i, gridCell(item))
                     }
                 }
                 .padding(.horizontal, 16)
             } else {
-                LazyVStack(spacing: 10) {
+                LazyVStack(spacing: 0) {
                     ForEach(Array(items.enumerated()), id: \.element.id) { i, item in
                         cell(item, i, listCell(item))
                     }
@@ -133,6 +150,14 @@ struct MediaCollection: View {
         .sheet(isPresented: Binding(get: { !moving.isEmpty }, set: { if !$0 { moving = [] } })) {
             FolderPicker { dest in library.move(moving, to: dest); moving = [] }
         }
+        .playlistPicker($addRequest)
+    }
+
+    /// Uniform grid: 2 equal columns on iPhone (more on wide screens), 12pt gaps.
+    static func gridColumns() -> [GridItem] {
+        let w = UIScreen.main.bounds.width
+        let n = w >= 700 ? max(3, Int(w / 240)) : 2
+        return Array(repeating: GridItem(.flexible(), spacing: 12, alignment: .top), count: n)
     }
 
     private func cell<V: View>(_ item: MediaItem, _ i: Int, _ content: V) -> some View {
@@ -148,7 +173,7 @@ struct MediaCollection: View {
             }
         }
         .buttonStyle(.plain)
-        .contextMenu { MediaActions(item: item, playAll: { presenter.play(items.map(\.url), index: i) }, renaming: $renaming, moving: $moving) }
+        .contextMenu { MediaActions(item: item, playAll: { presenter.play(items.map(\.url), index: i) }, renaming: $renaming, moving: $moving, addRequest: $addRequest) }
         .accessibilityIdentifier("media_\(item.fileName)")
     }
 
@@ -163,26 +188,30 @@ struct MediaCollection: View {
 
     private func gridCell(_ item: MediaItem) -> some View {
         VStack(alignment: .leading, spacing: 6) {
-            ZStack { ThumbView(url: item.url); MediaBadges(url: item.url, duration: item.duration).clipShape(RoundedRectangle(cornerRadius: 10)) }
-                .aspectRatio(16 / 9, contentMode: .fit)
-            Text(item.name).font(.footnote.weight(.semibold)).lineLimit(2).foregroundColor(.white)
+            ThumbBox(url: item.url, duration: item.duration)
+            Text(item.displayName).font(.footnote.weight(.semibold)).lineLimit(2, reservesSpace: true).truncationMode(.middle).foregroundColor(.white)
+                .multilineTextAlignment(.leading)
             Text(subtitle(item)).font(.caption2).foregroundColor(.secondary).lineLimit(1)
         }
+        .frame(maxWidth: .infinity, alignment: .topLeading)
+        .contentShape(Rectangle())
     }
     private func listCell(_ item: MediaItem) -> some View {
-        HStack(spacing: 12) {
-            ZStack { ThumbView(url: item.url, cornerRadius: 8); MediaBadges(url: item.url, duration: item.duration).clipShape(RoundedRectangle(cornerRadius: 8)) }
-                .frame(width: 140, height: 79)
+        HStack(alignment: .center, spacing: 12) {
+            ThumbBox(url: item.url, duration: item.duration, cornerRadius: 8).frame(width: 120, height: 68)
             VStack(alignment: .leading, spacing: 4) {
-                Text(item.name).font(.subheadline.weight(.semibold)).lineLimit(2).foregroundColor(.white)
+                Text(item.displayName).font(.subheadline.weight(.semibold)).lineLimit(2).truncationMode(.middle).foregroundColor(.white)
                 Text("\(subtitle(item)) · \(item.date.formatted(date: .abbreviated, time: .omitted))").font(.caption).foregroundColor(.secondary).lineLimit(1)
             }
             Spacer(minLength: 0)
         }
+        .frame(height: 84)
+        .contentShape(Rectangle())
     }
 }
 
 struct FolderRow: View {
+    static func countLabel(_ n: Int) -> String { n == 0 ? "No videos" : (n == 1 ? "1 video" : "\(n) videos") }
     let url: URL
     var icon = "folder.fill"
     var subtitle: String?
@@ -192,7 +221,7 @@ struct FolderRow: View {
                 .background(Color.accentVP.opacity(0.14), in: RoundedRectangle(cornerRadius: 10))
             VStack(alignment: .leading, spacing: 2) {
                 Text(url.lastPathComponent).font(.subheadline.weight(.semibold)).foregroundColor(.white)
-                Text(subtitle ?? "\(LibraryStore.shared.videoCount(in: url)) videos").font(.caption).foregroundColor(.secondary)
+                Text(subtitle ?? Self.countLabel(LibraryStore.shared.videoCount(in: url))).font(.caption).foregroundColor(.secondary)
             }
             Spacer()
             Image(systemName: "chevron.right").font(.caption).foregroundColor(.secondary)
@@ -214,6 +243,7 @@ struct LibraryView: View {
     @State private var moving: [URL] = []
     @State private var showStorage = false
     @State private var confirmMigration = false
+    @State private var addRequest: PlaylistAddRequest?
     @AppStorage("vp.photoCopiesPromptDismissed") private var migrationDismissed = false
 
     var sortMode: SortMode { SortMode(rawValue: settings.sortRaw) ?? .date }
@@ -225,6 +255,7 @@ struct LibraryView: View {
                     if search.isEmpty {
                         storageHeader
                         if library.storage.fromPhotosCount > 0 && !migrationDismissed { migrationBanner }
+                        if settings.folderView { LinkFilesFolderCard() }
                         ContinueWatchingRow()
                         if settings.folderView { folderSection } else {
                             VStack(alignment: .leading, spacing: 10) {
@@ -242,8 +273,9 @@ struct LibraryView: View {
             .background(Color.bgVP.ignoresSafeArea())
             .navigationTitle("Library")
             .searchable(text: $search, prompt: "Search all videos")
-            .refreshable { library.refresh(); photos.reload() }
+            .refreshable { await library.rescan() }
             .toolbar { toolbar }
+            .playlistPicker($addRequest) { selection = []; selecting = false }
             .safeAreaInset(edge: .bottom) { if selecting { selectionBar } }
             .navigationDestination(for: FolderItem.self) { f in FolderBrowserView(dir: f.url) }
             .navigationDestination(for: AllVideosRoute.self) { r in AllVideosPage(route: r) }
@@ -280,6 +312,8 @@ struct LibraryView: View {
                 }
                 SortPickerItems()
                 Button { newFolder = true } label: { Label("New folder", systemImage: "folder.badge.plus") }
+                Button { library.refreshAll() } label: { Label("Refresh library", systemImage: "arrow.clockwise") }
+                    .accessibilityIdentifier("refreshLibrary")
             } label: { Image(systemName: "line.3.horizontal.decrease.circle") }
                 .accessibilityIdentifier("libraryOptions")
         }
@@ -359,15 +393,18 @@ struct LibraryView: View {
         .id(library.refreshToken)
     }
 
+    private var orderedSelection: [URL] {
+        let order = library.allItems.map(\.url)
+        return Array(selection).sorted { (order.firstIndex(of: $0) ?? .max, $0.lastPathComponent) < (order.firstIndex(of: $1) ?? .max, $1.lastPathComponent) }
+    }
+
     private var selectionBar: some View {
         HStack(spacing: 22) {
             Text("\(selection.count) selected").font(.subheadline.weight(.semibold))
             Spacer()
             Button { presenter.play(Array(selection).sorted { $0.lastPathComponent < $1.lastPathComponent }, index: 0) } label: { Image(systemName: "play.fill") }.disabled(selection.isEmpty)
-            Menu {
-                Button { library.createPlaylist("", with: Array(selection)); selecting = false } label: { Label("New playlist", systemImage: "plus") }
-                ForEach(library.playlists) { p in Button(p.name) { library.add(Array(selection), toPlaylist: p.id); selecting = false } }
-            } label: { Image(systemName: "text.badge.plus") }.disabled(selection.isEmpty).accessibilityIdentifier("selectionAddToPlaylist")
+            Button { addRequest = PlaylistAddRequest(urls: orderedSelection) } label: { Image(systemName: "text.badge.plus") }
+                .disabled(selection.isEmpty).accessibilityIdentifier("selectionAddToPlaylist").accessibilityLabel("Add to playlist")
             Button { moving = Array(selection).filter { $0.isFileURL && $0.path.hasPrefix(Paths.documents.path) } } label: { Image(systemName: "folder") }.disabled(selection.isEmpty)
             Button(role: .destructive) { library.delete(Array(selection)); selection = []; selecting = false } label: { Image(systemName: "trash") }
                 .disabled(selection.isEmpty || !selection.contains { $0.isFileURL })
@@ -400,6 +437,7 @@ struct SmartFolderRow: View {
 struct ContinueWatchingRow: View {
     @EnvironmentObject var presenter: PlayerPresenter
     @EnvironmentObject var library: LibraryStore
+    @State private var addRequest: PlaylistAddRequest?
     var body: some View {
         let recents = PlaybackStore.shared.recentURLs().filter { PlaybackStore.shared.position($0) > 3 || !$0.isLocalMedia }.prefix(12)
         if !recents.isEmpty {
@@ -414,25 +452,36 @@ struct ContinueWatchingRow: View {
                         ForEach(Array(recents), id: \.self) { u in
                             Button { presenter.play([u], index: 0) } label: {
                                 VStack(alignment: .leading, spacing: 6) {
-                                    ZStack { ThumbView(url: u); MediaBadges(url: u).clipShape(RoundedRectangle(cornerRadius: 10)) }
-                                        .frame(width: 200, height: 112)
-                                    Text(u.deletingPathExtension().lastPathComponent.removingPercentEncoding ?? u.lastPathComponent).font(.caption.weight(.semibold)).lineLimit(1).frame(width: 200, alignment: .leading)
+                                    ThumbBox(url: u).frame(width: 200, height: 112)
+                                    Text(library.displayName(for: u)).font(.caption.weight(.semibold)).lineLimit(1).frame(width: 200, alignment: .leading)
                                     if PlaybackStore.shared.position(u) > 0 {
                                         Text("\(Fmt.time(PlaybackStore.shared.position(u))) watched").font(.caption2).foregroundColor(.secondary)
                                     }
                                 }
                             }.buttonStyle(.plain)
+                            .contextMenu {
+                                Button { presenter.play([u], index: 0) } label: { Label("Play", systemImage: "play.fill") }
+                                AddToPlaylistButton(urls: [u], request: $addRequest)
+                                Button(role: .destructive) { PlaybackStore.shared.removeRecent(u); library.refreshToken = UUID() } label: { Label("Remove from Continue watching", systemImage: "xmark.circle") }
+                            }
                         }
                     }.padding(.horizontal, 16)
                 }
             }
             .id(library.refreshToken)
+            .playlistPicker($addRequest)
         }
     }
 }
 
 struct FolderBrowserView: View {
     let dir: URL
+    @State private var typeFilter: TypeFilter
+    init(dir: URL) {
+        self.dir = dir
+        _typeFilter = State(initialValue: TypeFilter.load(Self.key(dir)))
+    }
+    static func key(_ dir: URL) -> String { "folder:" + Paths.norm(dir.standardizedFileURL.path).replacingOccurrences(of: Paths.norm(Paths.documents.path), with: "~") }
     @EnvironmentObject var library: LibraryStore
     @EnvironmentObject var presenter: PlayerPresenter
     @ObservedObject var settings = AppSettings.shared
@@ -442,12 +491,26 @@ struct FolderBrowserView: View {
     @State private var newFolderName = ""
     @State private var renamingFolder: FolderItem?
     @State private var renameText = ""
+    @State private var addRequest: PlaylistAddRequest?
 
     var body: some View {
-        let c = library.contents(of: dir)
-        let files = library.sorted(c.files, by: SortMode(rawValue: settings.sortRaw) ?? .date, ascending: settings.sortAscending)
+        let c = library.contents(of: dir, hideEmptyLinked: true)
+        let mode = SortMode(rawValue: settings.sortRaw) ?? .date
+        let files = library.sorted(typeFilter.apply(c.files), by: mode, ascending: settings.sortAscending)
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
+                if !c.files.isEmpty {
+                    HStack(spacing: 12) {
+                        Text("\(files.count) \(files.count == 1 ? "item" : "items")").font(.caption).foregroundColor(.secondary)
+                        Spacer()
+                        Menu { SortPickerItems() } label: {
+                            Label(([mode.label, SortPickerItems.orderLabel(mode, ascending: settings.sortAscending)] + [typeFilter.label].compactMap { $0 }).joined(separator: " · "),
+                                  systemImage: "arrow.up.arrow.down").font(.caption.weight(.semibold)).lineLimit(1)
+                        }
+                        TypeFilterMenu(filter: $typeFilter, items: c.files)
+                        Button { settings.gridMode.toggle() } label: { Image(systemName: settings.gridMode ? "list.bullet" : "square.grid.2x2") }
+                    }.padding(.horizontal, 16)
+                }
                 if !files.isEmpty {
                     HStack(spacing: 12) {
                         Button { presenter.play(files.map(\.url), index: 0) } label: { Label("Play all", systemImage: "play.fill").frame(maxWidth: .infinity) }
@@ -478,8 +541,10 @@ struct FolderBrowserView: View {
         .background(Color.bgVP.ignoresSafeArea())
         .navigationTitle(dir.lastPathComponent)
         .navigationBarTitleDisplayMode(.inline)
-        .refreshable { library.refresh() }
+        .refreshable { await library.rescan() }
+        .onChange(of: typeFilter) { _, f in f.save(Self.key(dir)) }
         .id(library.refreshToken)
+        .playlistPicker($addRequest) { selection = []; selecting = false }
         .toolbar {
             ToolbarItemGroup(placement: .topBarTrailing) {
                 Button(selecting ? "Done" : "Select") { selecting.toggle(); selection = [] }
@@ -487,6 +552,7 @@ struct FolderBrowserView: View {
                     Picker("View", selection: $settings.gridMode) { Text("Grid").tag(true); Text("List").tag(false) }
                     SortPickerItems()
                     if dir.path.hasPrefix(Paths.documents.path) { Button { newFolder = true } label: { Label("New folder", systemImage: "folder.badge.plus") } }
+                    Button { library.refreshAll() } label: { Label("Refresh", systemImage: "arrow.clockwise") }
                 } label: { Image(systemName: "ellipsis.circle") }
             }
         }
@@ -495,10 +561,8 @@ struct FolderBrowserView: View {
                 HStack(spacing: 22) {
                     Text("\(selection.count) selected").font(.subheadline.weight(.semibold))
                     Spacer()
-                    Menu {
-                        Button { library.createPlaylist(dir.lastPathComponent, with: Array(selection)); selecting = false } label: { Label("New playlist", systemImage: "plus") }
-                        ForEach(library.playlists) { p in Button(p.name) { library.add(Array(selection), toPlaylist: p.id); selecting = false } }
-                    } label: { Image(systemName: "text.badge.plus") }.disabled(selection.isEmpty)
+                    Button { addRequest = PlaylistAddRequest(urls: files.map(\.url).filter { selection.contains($0) }) } label: { Image(systemName: "text.badge.plus") }
+                        .disabled(selection.isEmpty).accessibilityIdentifier("selectionAddToPlaylist").accessibilityLabel("Add to playlist")
                     Button(role: .destructive) { library.delete(Array(selection)); selection = []; selecting = false } label: { Image(systemName: "trash") }.disabled(selection.isEmpty)
                 }.font(.title3).padding(.horizontal, 20).padding(.vertical, 12).background(.bar)
             }

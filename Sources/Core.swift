@@ -127,6 +127,8 @@ struct MediaItem: Identifiable, Hashable {
         duration = nil
         source = MediaSource.classify(url)
     }
+    /// Title to show. Photos assets often carry UUID-like file names; show the recording date/time instead.
+    var displayName: String { DisplayName.title(name: name, date: date) }
     init(remote: URL) { url = remote; size = 0; date = Date(); dateAdded = Date(); duration = nil; source = .app }
     init(url: URL, size: Int64, date: Date, dateAdded: Date, duration: Double?, source: MediaSource) {
         self.url = url; self.size = size; self.date = date; self.dateAdded = dateAdded; self.duration = duration; self.source = source
@@ -141,9 +143,12 @@ enum LibraryQuery {
         for l in lists { for m in l where seen.insert(m.id).inserted { out.append(m) } }
         return out
     }
-    static func filter(_ items: [MediaItem], source: SourceFilter = .all, search: String = "") -> [MediaItem] {
+    static func filter(_ items: [MediaItem], source: SourceFilter = .all, search: String = "", includeAudio: Bool = true) -> [MediaItem] {
         let q = search.trimmingCharacters(in: .whitespaces)
-        return items.filter { source.matches($0.source) && (q.isEmpty || $0.fileName.localizedCaseInsensitiveContains(q)) }
+        return items.filter {
+            source.matches($0.source) && (includeAudio || !MediaFormats.isAudio($0.url))
+                && (q.isEmpty || $0.fileName.localizedCaseInsensitiveContains(q) || $0.displayName.localizedCaseInsensitiveContains(q))
+        }
     }
     static func sort(_ items: [MediaItem], by mode: SortMode, ascending: Bool? = nil, duration: (MediaItem) -> Double = { $0.duration ?? 0 }) -> [MediaItem] {
         let asc = ascending ?? mode.defaultAscending
@@ -167,6 +172,24 @@ enum LibraryQuery {
             return items.sorted { cmp(d[$0.id] ?? 0, d[$1.id] ?? 0, $0, $1) }
         }
     }
+    /// Drops repeats of the same video seen through two sources (e.g. Files and Photos): same name
+    /// (case-insensitive, no extension) and, when both are known, same size and duration (±1s). First wins.
+    static func dedupe(_ items: [MediaItem], duration: (MediaItem) -> Double? = { $0.duration }) -> [MediaItem] {
+        var seen: [String: [MediaItem]] = [:]
+        var out: [MediaItem] = []
+        for m in items {
+            let k = m.name.lowercased()
+            let dupe = (seen[k] ?? []).contains { o in
+                let sizeOK = o.size == 0 || m.size == 0 || o.size == m.size
+                let da = duration(o), db = duration(m)
+                let durOK = da == nil || db == nil || abs((da ?? 0) - (db ?? 0)) <= 1
+                return sizeOK && durOK
+            }
+            if dupe { continue }
+            seen[k, default: []].append(m); out.append(m)
+        }
+        return out
+    }
     /// Pairs app copies (e.g. old "From Photos" imports) with the Photos asset of the same file name.
     static func matchCopies(_ copies: [MediaItem], to photos: [MediaItem]) -> [URL: URL] {
         var byName: [String: URL] = [:]
@@ -179,6 +202,24 @@ enum LibraryQuery {
             if let u = byName[stripped.lowercased()] { out[c.url] = u }
         }
         return out
+    }
+}
+
+/// Friendly titles for files whose names are machine ids (e.g. Photos "3F2504E0-4F89-….MOV").
+enum DisplayName {
+    private static let uuidRegex = try! NSRegularExpression(pattern: "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", options: [.caseInsensitive])
+    private static let hexRegex = try! NSRegularExpression(pattern: "^[0-9a-f]{24,}$", options: [.caseInsensitive])
+    static func looksLikeID(_ name: String) -> Bool {
+        let r = NSRange(name.startIndex..., in: name)
+        return uuidRegex.firstMatch(in: name, range: r) != nil || hexRegex.firstMatch(in: name, range: r) != nil
+    }
+    static let formatter: DateFormatter = {
+        let f = DateFormatter(); f.dateStyle = .medium; f.timeStyle = .short; return f
+    }()
+    static func title(name: String, date: Date?) -> String {
+        guard looksLikeID(name) else { return name }
+        guard let d = date, d != .distantPast else { return "Video" }
+        return "Video · " + formatter.string(from: d)
     }
 }
 
@@ -306,6 +347,8 @@ final class AppSettings: ObservableObject {
     @AppStorage("set.swapGestures") var swapGestureSides: Bool = false
     @AppStorage("set.autoPiP") var autoPiP: Bool = true
     @AppStorage("set.desktopTerabox") var teraboxDesktopMode: Bool = false
+    /// Show a video only once when it is both in Files and in Photos.
+    @AppStorage("set.hideDuplicates") var hideDuplicates: Bool = false
 }
 
 enum SortMode: String, CaseIterable, Identifiable {
@@ -328,4 +371,57 @@ extension Color {
     static let accentVP = Color(red: 1.0, green: 0.42, blue: 0.2)
     static let bgVP = Color(red: 0.04, green: 0.04, blue: 0.06)
     static let cardVP = Color(white: 0.11)
+}
+
+/// File-type filter: All / Video / Audio plus optional specific formats (MKV, MP4, MP3…). Remembered per screen.
+struct TypeFilter: Codable, Equatable {
+    enum Kind: String, Codable, CaseIterable, Identifiable { case all = "All", video = "Video", audio = "Audio"; var id: String { rawValue } }
+    var kind: Kind = .all
+    var formats: Set<String> = []   // lowercased extensions; empty = any format of `kind`
+
+    var isActive: Bool { kind != .all || !formats.isEmpty }
+
+    static func ext(_ url: URL) -> String { url.pathExtension.lowercased() }
+
+    func matches(_ url: URL) -> Bool {
+        let e = Self.ext(url)
+        switch kind {
+        case .all: break
+        case .video: if MediaFormats.isAudio(url) { return false }
+        case .audio: if !MediaFormats.isAudio(url) { return false }
+        }
+        return formats.isEmpty || formats.contains(e)
+    }
+    func apply(_ items: [MediaItem]) -> [MediaItem] { isActive ? items.filter { matches($0.url) } : items }
+
+    /// Formats present in `items` (restricted to `kind`), with counts, most common first.
+    func availableFormats(in items: [MediaItem]) -> [(ext: String, count: Int)] {
+        var c: [String: Int] = [:]
+        for m in items {
+            switch kind {
+            case .all: break
+            case .video: if MediaFormats.isAudio(m.url) { continue }
+            case .audio: if !MediaFormats.isAudio(m.url) { continue }
+            }
+            let e = Self.ext(m.url); if !e.isEmpty { c[e, default: 0] += 1 }
+        }
+        return c.map { ($0.key, $0.value) }.sorted { $0.count != $1.count ? $0.count > $1.count : $0.ext < $1.ext }
+    }
+
+    /// Short header label, nil when no filter ("MKV", "MP4, MKV", "Audio", "Video · MKV +2").
+    var label: String? {
+        guard isActive else { return nil }
+        let f = formats.sorted().map { $0.uppercased() }
+        if f.isEmpty { return kind.rawValue }
+        let shown = f.count <= 2 ? f.joined(separator: ", ") : "\(f[0]) +\(f.count - 1)"
+        return shown
+    }
+
+    static func load(_ key: String) -> TypeFilter {
+        guard let d = UserDefaults.standard.data(forKey: "vp.typeFilter." + key), let f = try? JSONDecoder().decode(TypeFilter.self, from: d) else { return TypeFilter() }
+        return f
+    }
+    func save(_ key: String) {
+        if let d = try? JSONEncoder().encode(self) { UserDefaults.standard.set(d, forKey: "vp.typeFilter." + key) }
+    }
 }

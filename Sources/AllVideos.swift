@@ -71,17 +71,97 @@ struct PhotosAccessBanner: View {
     }
 }
 
-/// The merged list: Photos library + linked Files + the app's own folders, with source chips and sorting.
+/// Menu: All / Video / Audio + per-format multi-select built from the formats present (with counts).
+struct TypeFilterMenu: View {
+    @Binding var filter: TypeFilter
+    let items: [MediaItem]
+    var body: some View {
+        Menu {
+            Picker("Type", selection: Binding(get: { filter.kind }, set: { k in
+                filter.kind = k
+                // drop formats that don't belong to the new kind
+                let allowed = Set(TypeFilter(kind: k).availableFormats(in: items).map(\.ext))
+                filter.formats = filter.formats.intersection(allowed)
+            })) {
+                ForEach(TypeFilter.Kind.allCases) { k in
+                    let n = TypeFilter(kind: k).apply(items).count
+                    Text("\(k.rawValue) (\(n))").tag(k)
+                }
+            }
+            let formats = TypeFilter(kind: filter.kind).availableFormats(in: items)
+            if !formats.isEmpty {
+                Section("Formats") {
+                    ForEach(formats, id: \.ext) { f in
+                        Toggle(isOn: Binding(get: { filter.formats.contains(f.ext) }, set: { on in
+                            if on { filter.formats.insert(f.ext) } else { filter.formats.remove(f.ext) }
+                        })) { Text("\(f.ext.uppercased()) (\(f.count))") }
+                    }
+                }
+            }
+            if filter.isActive {
+                Button(role: .destructive) { filter = TypeFilter() } label: { Label("Clear type filter", systemImage: "xmark.circle") }
+            }
+        } label: {
+            Image(systemName: filter.isActive ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease.circle")
+                .foregroundColor(filter.isActive ? .accentVP : .white)
+        }
+        .accessibilityIdentifier("typeFilterMenu")
+        .accessibilityLabel("File type filter")
+    }
+}
+
+/// Source chips (All / Photos / Files / Downloaded) in a horizontal scroller.
+struct SourceChips: View {
+    @Binding var filter: SourceFilter
+    let counts: (SourceFilter) -> Int
+    var body: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                ForEach(SourceFilter.allCases) { f in
+                    let on = filter == f
+                    Button { filter = f } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: f.icon).font(.caption2)
+                            Text("\(f.rawValue) \(counts(f))").font(.caption.weight(.semibold))
+                        }
+                        .padding(.horizontal, 12).padding(.vertical, 7)
+                        .foregroundColor(on ? .black : .white)
+                        .background(on ? Color.accentVP : Color.cardVP, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("chip_\(f.rawValue)")
+                }
+            }
+            .padding(.leading, 16).padding(.trailing, 28).padding(.vertical, 8)
+        }
+        .frame(height: 46)
+    }
+}
+
+/// The merged list: Photos library + linked Files + the app's own folders, with source chips, type filter and sorting.
 struct AllVideosContent: View {
     var search: String = ""
     var filterOverride: Binding<SourceFilter>? = nil
     var linkedOnly = false
     var selecting = false
+    /// Chips are drawn by the parent (pinned under the nav bar) when false.
+    var showChips = true
     @Binding var selection: Set<URL>
     @EnvironmentObject var library: LibraryStore
     @EnvironmentObject var presenter: PlayerPresenter
     @ObservedObject var settings = AppSettings.shared
     @ObservedObject var photos = PhotosLibrary.shared
+    @State private var typeFilter: TypeFilter
+    private let screenKey: String
+
+    init(search: String = "", filterOverride: Binding<SourceFilter>? = nil, linkedOnly: Bool = false, selecting: Bool = false,
+         showChips: Bool = true, screenKey: String? = nil, selection: Binding<Set<URL>>) {
+        self.search = search; self.filterOverride = filterOverride; self.linkedOnly = linkedOnly
+        self.selecting = selecting; self.showChips = showChips; self._selection = selection
+        let key = screenKey ?? (search.isEmpty ? (linkedOnly ? "linkedFiles" : "allVideos") : "search")
+        self.screenKey = key
+        _typeFilter = State(initialValue: TypeFilter.load(key))
+    }
 
     private var filter: Binding<SourceFilter> {
         filterOverride ?? Binding(get: { SourceFilter(rawValue: settings.sourceFilterRaw) ?? .all }, set: { settings.sourceFilterRaw = $0.rawValue })
@@ -89,34 +169,44 @@ struct AllVideosContent: View {
     private var mode: SortMode { SortMode(rawValue: settings.sortRaw) ?? .date }
 
     private var base: [MediaItem] {
-        guard linkedOnly else { return library.allItems }
+        guard linkedOnly else {
+            guard settings.hideDuplicates else { return library.allItems }
+            let ps = PlaybackStore.shared
+            return LibraryQuery.dedupe(library.allItems) { $0.duration ?? ps.duration($0.url) }
+        }
         let linked = Set(library.linkedFileEntries.compactMap { library.url(for: $0)?.standardizedFileURL })
         return library.allItems.filter { $0.url.isFileURL && linked.contains($0.url.standardizedFileURL) }
     }
 
     var body: some View {
         let all = base
-        let items = library.sorted(LibraryQuery.filter(all, source: linkedOnly ? .all : filter.wrappedValue, search: search),
-                                   by: mode, ascending: settings.sortAscending)
+        let bySource = LibraryQuery.filter(all, source: linkedOnly ? .all : filter.wrappedValue, search: search)
+        let items = library.sorted(typeFilter.apply(bySource), by: mode, ascending: settings.sortAscending)
         VStack(alignment: .leading, spacing: 12) {
-            if !linkedOnly { chips(all) }
+            if !linkedOnly && showChips {
+                SourceChips(filter: filter) { f in typeFilter.apply(LibraryQuery.filter(all, source: f, search: search)).count }
+            }
             HStack(spacing: 12) {
-                Text(search.isEmpty ? "\(items.count) videos" : "\(items.count) results").font(.caption).foregroundColor(.secondary)
+                Text(search.isEmpty ? "\(items.count) \(items.count == 1 ? "item" : "items")" : "\(items.count) results").font(.caption).foregroundColor(.secondary)
                     .accessibilityIdentifier("allVideosCount")
                 Spacer()
                 Menu {
                     SortPickerItems()
                 } label: {
-                    Label("\(mode.label) · \(SortPickerItems.orderLabel(mode, ascending: settings.sortAscending))", systemImage: "arrow.up.arrow.down")
-                        .font(.caption.weight(.semibold))
+                    Label(headerLabel, systemImage: "arrow.up.arrow.down")
+                        .font(.caption.weight(.semibold)).lineLimit(1)
                 }
                 .accessibilityIdentifier("sortMenu")
+                TypeFilterMenu(filter: $typeFilter, items: bySource)
                 Button { settings.gridMode.toggle() } label: { Image(systemName: settings.gridMode ? "list.bullet" : "square.grid.2x2") }
                     .accessibilityIdentifier("gridListToggle")
                     .accessibilityLabel(settings.gridMode ? "Show as list" : "Show as grid")
             }
             .padding(.horizontal, 16)
             if !linkedOnly && (filter.wrappedValue == .all || filter.wrappedValue == .photos) { PhotosAccessBanner() }
+            if !linkedOnly && search.isEmpty && (filter.wrappedValue == .all || filter.wrappedValue == .files) {
+                LinkFilesFolderCard(showHide: filter.wrappedValue != .files)
+            }
             if !items.isEmpty && search.isEmpty {
                 HStack(spacing: 12) {
                     Button { presenter.play(items.map(\.url), index: 0) } label: { Label("Play all", systemImage: "play.fill").frame(maxWidth: .infinity) }
@@ -128,37 +218,21 @@ struct AllVideosContent: View {
             if items.isEmpty {
                 VStack(spacing: 10) {
                     Image(systemName: "film.stack").font(.largeTitle).foregroundColor(.secondary)
-                    Text(search.isEmpty ? "No videos here yet" : "No matches").font(.headline)
-                    if search.isEmpty {
-                        Text("Allow Photos access, add files or folders from Files in Sources, download in Network, or use “Open in VPlayer” from any app.")
+                    Text(search.isEmpty ? (typeFilter.isActive ? "Nothing matches this file type" : "No videos here yet") : "No matches").font(.headline)
+                    if typeFilter.isActive { Button("Clear type filter") { typeFilter = TypeFilter() }.font(.footnote) }
+                    else if search.isEmpty {
+                        Text("Allow Photos access, link a Files folder, download in Network, or use “Open in VPlayer” from any app.")
                             .font(.caption).foregroundColor(.secondary).multilineTextAlignment(.center)
                     }
                 }.frame(maxWidth: .infinity).padding(30)
             }
             MediaCollection(items: items, grid: settings.gridMode, selecting: selecting, selection: $selection)
         }
+        .onChange(of: typeFilter) { _, f in f.save(screenKey) }
     }
 
-    private func chips(_ all: [MediaItem]) -> some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 8) {
-                ForEach(SourceFilter.allCases) { f in
-                    let n = f == .all ? all.count : all.filter { f.matches($0.source) }.count
-                    let on = filter.wrappedValue == f
-                    Button { filter.wrappedValue = f } label: {
-                        HStack(spacing: 5) {
-                            Image(systemName: f.icon).font(.caption2)
-                            Text("\(f.rawValue) \(n)").font(.caption.weight(.semibold))
-                        }
-                        .padding(.horizontal, 12).padding(.vertical, 7)
-                        .foregroundColor(on ? .black : .white)
-                        .background(on ? Color.accentVP : Color.cardVP, in: Capsule())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityIdentifier("chip_\(f.rawValue)")
-                }
-            }.padding(.horizontal, 16)
-        }
+    private var headerLabel: String {
+        ([mode.label, SortPickerItems.orderLabel(mode, ascending: settings.sortAscending)] + [typeFilter.label].compactMap { $0 }).joined(separator: " · ")
     }
 }
 
@@ -171,24 +245,39 @@ struct AllVideosPage: View {
     @State private var search = ""
     @State private var selecting = false
     @State private var selection = Set<URL>()
+    @State private var addRequest: PlaylistAddRequest?
 
     init(route: AllVideosRoute) {
         self.route = route
         _filter = State(initialValue: route.filter)
     }
 
+    private var screenKey: String { route.linkedOnly ? "linkedFiles" : (route.filter == .photos ? "photos" : "allVideosPage") }
+
     var body: some View {
         ScrollView {
-            AllVideosContent(search: search, filterOverride: $filter, linkedOnly: route.linkedOnly, selecting: selecting, selection: $selection)
+            AllVideosContent(search: search, filterOverride: $filter, linkedOnly: route.linkedOnly, selecting: selecting,
+                             showChips: false, screenKey: search.isEmpty ? screenKey : "search", selection: $selection)
+                .id(search.isEmpty ? screenKey : "search")
                 .padding(.vertical, 10).padding(.bottom, 30)
         }
+        .safeAreaInset(edge: .top, spacing: 0) {
+            if !route.linkedOnly {
+                SourceChips(filter: $filter) { f in LibraryQuery.filter(library.allItems, source: f, search: search).count }
+                    .background(Color.bgVP)
+            }
+        }
         .background(Color.bgVP.ignoresSafeArea())
-        .navigationTitle(route.linkedOnly ? "Linked files" : "All Videos")
+        .navigationTitle(route.linkedOnly ? "Linked files" : (route.filter == .photos ? "Photos" : "All Videos"))
         .navigationBarTitleDisplayMode(.inline)
         .searchable(text: $search, prompt: "Search all videos")
-        .refreshable { library.refresh(); PhotosLibrary.shared.reload() }
+        .refreshable { await library.rescan() }
+        .playlistPicker($addRequest) { selection = []; selecting = false }
         .toolbar {
-            Button(selecting ? "Done" : "Select") { selecting.toggle(); selection = [] }
+            ToolbarItemGroup(placement: .topBarTrailing) {
+                Button { library.refreshAll() } label: { Image(systemName: "arrow.clockwise") }.accessibilityLabel("Refresh")
+                Button(selecting ? "Done" : "Select") { selecting.toggle(); selection = [] }
+            }
         }
         .safeAreaInset(edge: .bottom) {
             if selecting {
@@ -196,10 +285,8 @@ struct AllVideosPage: View {
                     Text("\(selection.count) selected").font(.subheadline.weight(.semibold))
                     Spacer()
                     Button { presenter.play(Array(selection), index: 0) } label: { Image(systemName: "play.fill") }.disabled(selection.isEmpty)
-                    Menu {
-                        Button { library.createPlaylist("", with: Array(selection)); selecting = false } label: { Label("New playlist", systemImage: "plus") }
-                        ForEach(library.playlists) { p in Button(p.name) { library.add(Array(selection), toPlaylist: p.id); selecting = false } }
-                    } label: { Image(systemName: "text.badge.plus") }.disabled(selection.isEmpty)
+                    Button { addRequest = PlaylistAddRequest(urls: library.allItems.map(\.url).filter { selection.contains($0) }) } label: { Image(systemName: "text.badge.plus") }
+                        .disabled(selection.isEmpty).accessibilityIdentifier("selectionAddToPlaylist").accessibilityLabel("Add to playlist")
                 }.font(.title3).padding(.horizontal, 20).padding(.vertical, 12).background(.bar)
             }
         }

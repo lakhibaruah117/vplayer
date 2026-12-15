@@ -32,7 +32,17 @@ final class LibraryStore: ObservableObject {
     static let shared = LibraryStore()
 
     /// Everything: Photos library videos + linked Files + the app's own folders.
-    @Published var allItems: [MediaItem] = []
+    @Published var allItems: [MediaItem] = [] { didSet { itemIndex = Dictionary(allItems.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a }) } }
+    private var itemIndex: [String: MediaItem] = [:]
+    /// The library entry for a URL (file or Photos asset), if known.
+    func item(for url: URL) -> MediaItem? { itemIndex[MediaItem(remote: url).id] }
+    /// Friendly title for any URL (Photos UUID names become the recording date/time).
+    func displayName(for url: URL) -> String {
+        if let m = item(for: url) { return m.displayName }
+        let n = url.deletingPathExtension().lastPathComponent
+        return DisplayName.title(name: n.removingPercentEncoding ?? n, date: nil)
+    }
+    @Published var isRefreshing = false
     @Published var fileItems: [MediaItem] = []
     @Published var linkedFolders: [LinkedFolder] = []
     @Published var playlists: [Playlist] = []
@@ -59,7 +69,22 @@ final class LibraryStore: ObservableObject {
     var photoItems: [MediaItem] { PhotosLibrary.shared.items }
 
     // MARK: Scanning
-    func refresh() {
+    /// Rescans everything: re-resolves linked folders, the app's folders, linked Files folders and the Photos library.
+    func refreshAll(completion: (() -> Void)? = nil) {
+        PhotosLibrary.shared.refreshStatus()
+        PhotosLibrary.shared.reload()
+        refresh(completion: completion)
+    }
+    /// async variant for `.refreshable` (keeps the spinner until the scan is done).
+    func rescan() async {
+        await withCheckedContinuation { (c: CheckedContinuation<Void, Never>) in
+            DispatchQueue.main.async { self.refreshAll { c.resume() } }
+        }
+    }
+
+    func refresh(completion: (() -> Void)? = nil) {
+        resolveMissingLinks()
+        isRefreshing = true
         let linked = linkedFolders.compactMap { lf in resolvedLinked[lf.id].map { (lf, $0) } }
         DispatchQueue.global(qos: .userInitiated).async {
             var items: [MediaItem] = []
@@ -89,8 +114,9 @@ final class LibraryStore: ObservableObject {
                     if self.fm.fileExists(atPath: root.path) { items.append(MediaItem(url: root)) }
                     continue
                 }
-                guard let en = self.fm.enumerator(at: root, includingPropertiesForKeys: [.fileSizeKey, .creationDateKey, .addedToDirectoryDateKey], options: [.skipsHiddenFiles, .skipsPackageDescendants]) else { continue }
-                for case let url as URL in en where MediaFormats.isMedia(url) {
+                // Walk with contentsOfDirectory (the same call the folder browser uses, which works for every
+                // Files location); NSDirectoryEnumerator can come back empty for some file-provider folders.
+                for url in Self.mediaFiles(under: root) {
                     var m = MediaItem(url: url)
                     m.source = .linked
                     items.append(m)
@@ -102,8 +128,23 @@ final class LibraryStore: ObservableObject {
                 self.allItems = LibraryQuery.merge([files, PhotosLibrary.shared.items])
                 self.storage = st
                 self.refreshToken = UUID()
+                self.isRefreshing = false
+                completion?()
             }
         }
+    }
+
+    /// Recursive list of media files under `root` (hidden files and packages skipped, max depth 12).
+    static func mediaFiles(under root: URL, depth: Int = 0) -> [URL] {
+        guard depth < 12, let list = try? FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: [.isDirectoryKey, .isPackageKey], options: [.skipsHiddenFiles]) else { return [] }
+        var out: [URL] = []
+        for u in list {
+            let v = try? u.resourceValues(forKeys: [.isDirectoryKey, .isPackageKey])
+            if v?.isDirectory == true {
+                if v?.isPackage != true { out += mediaFiles(under: u, depth: depth + 1) }
+            } else if MediaFormats.isMedia(u) { out.append(u) }
+        }
+        return out
     }
 
     enum StorageKind { case downloads, imported, fromPhotos, other }
@@ -157,7 +198,7 @@ final class LibraryStore: ObservableObject {
         return freed
     }
 
-    func contents(of dir: URL) -> (folders: [FolderItem], files: [MediaItem]) {
+    func contents(of dir: URL, hideEmptyLinked: Bool = false) -> (folders: [FolderItem], files: [MediaItem]) {
         let access = dir.startAccessingSecurityScopedResource()
         defer { if access && !isLinkedRoot(dir) { dir.stopAccessingSecurityScopedResource() } }
         guard let list = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles]) else { return ([], []) }
@@ -167,11 +208,20 @@ final class LibraryStore: ObservableObject {
             if isDir { if u.lastPathComponent != "Inbox" { folders.append(FolderItem(url: u)) } }
             else if MediaFormats.isMedia(u) { files.append(MediaItem(url: u)) }
         }
+        // Inside folders linked from Files, subfolders without any video/audio (e.g. code projects) are just noise.
+        if hideEmptyLinked && MediaSource.classify(dir) == .linked { folders.removeAll { videoCount(in: $0.url) == 0 } }
         folders.sort { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
         return (folders, files)
     }
 
+    /// Media files under `dir` (recursive), taken from the last library scan so it matches what All Videos shows.
     func videoCount(in dir: URL) -> Int {
+        let root = Paths.norm(dir.standardizedFileURL.path) + "/"
+        let fromScan = fileItems.filter { $0.url.isFileURL && Paths.norm($0.url.standardizedFileURL.path).hasPrefix(root) }.count
+        if fromScan > 0 || !fileItems.isEmpty { return fromScan }
+        return videoCountOnDisk(in: dir)
+    }
+    func videoCountOnDisk(in dir: URL) -> Int {
         guard let en = fm.enumerator(at: dir, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) else { return 0 }
         var n = 0
         for case let u as URL in en where MediaFormats.isMedia(u) { n += 1 }
@@ -272,19 +322,45 @@ final class LibraryStore: ObservableObject {
         saveLinked(); refresh()
     }
     func url(for lf: LinkedFolder) -> URL? { resolvedLinked[lf.id] }
+    /// Videos found under a linked folder in the last scan.
+    func videoCount(linked lf: LinkedFolder) -> Int {
+        guard let u = resolvedLinked[lf.id] else { return 0 }
+        let root = Paths.norm(u.standardizedFileURL.path)
+        return fileItems.filter { $0.url.isFileURL && Paths.norm($0.url.standardizedFileURL.path).hasPrefix(root + "/") }.count
+    }
     func isLinkedRoot(_ url: URL) -> Bool { resolvedLinked.values.contains { url.path.hasPrefix($0.path) } }
     var linkedFileEntries: [LinkedFolder] { linkedFolders.filter(\.linksFile) }
     var linkedFolderEntries: [LinkedFolder] { linkedFolders.filter { !$0.linksFile } }
+
+    /// Bookmarks that could not be resolved at launch (e.g. the file provider was not ready) are retried on every refresh.
+    private func resolveMissingLinks() {
+        var changed = false
+        for i in linkedFolders.indices where resolvedLinked[linkedFolders[i].id] == nil {
+            if let r = Self.resolve(linkedFolders[i]) { resolvedLinked[r.1.id] = r.0; linkedFolders[i] = r.1; changed = true }
+        }
+        if changed { saveLinked() }
+    }
+
+    /// Resolves a bookmark and starts security-scoped access, kept open for as long as the app runs
+    /// (scanning, thumbnails and playback all read through it). iOS has no `.withSecurityScope` option:
+    /// bookmarks made from a document-picker URL carry the scope implicitly, so options are [].
+    static func resolve(_ link: LinkedFolder) -> (URL, LinkedFolder)? {
+        var lf = link
+        var stale = false
+        guard let u = try? URL(resolvingBookmarkData: lf.bookmark, options: [], relativeTo: nil, bookmarkDataIsStale: &stale) else { return nil }
+        _ = u.startAccessingSecurityScopedResource()
+        if stale, let nd = try? u.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil) { lf.bookmark = nd }
+        return (u, lf)
+    }
 
     private func loadLinked() {
         guard let data = UserDefaults.standard.data(forKey: "vp.linked"),
               let list = try? JSONDecoder().decode([LinkedFolder].self, from: data) else { return }
         var updated: [LinkedFolder] = []
         for var lf in list {
-            var stale = false
-            if let u = try? URL(resolvingBookmarkData: lf.bookmark, options: [], relativeTo: nil, bookmarkDataIsStale: &stale) {
-                _ = u.startAccessingSecurityScopedResource()
-                if stale, let nd = try? u.bookmarkData() { lf.bookmark = nd }
+            if let r = Self.resolve(lf) {
+                let u = r.0
+                lf = r.1
                 let newPath = u.standardizedFileURL.path
                 if let old = lf.lastPath, old != newPath {
                     // the folder/file moved: keep its history and playlist entries
@@ -328,10 +404,17 @@ final class LibraryStore: ObservableObject {
         playlists[i].name = name; savePlaylists()
     }
     func deletePlaylist(_ id: UUID) { playlists.removeAll { $0.id == id }; savePlaylists() }
-    func add(_ urls: [URL], toPlaylist id: UUID) {
-        guard let i = playlists.firstIndex(where: { $0.id == id }) else { return }
-        for u in urls { let k = PlaybackStore.key(u); if !playlists[i].items.contains(k) { playlists[i].items.append(k) } }
+    /// Adds videos (skipping ones already in it). Returns how many were added.
+    @discardableResult
+    func add(_ urls: [URL], toPlaylist id: UUID) -> Int {
+        guard let i = playlists.firstIndex(where: { $0.id == id }) else { return 0 }
+        var n = 0
+        for u in urls { let k = PlaybackStore.key(u); if !playlists[i].items.contains(k) { playlists[i].items.append(k); n += 1 } }
         savePlaylists()
+        return n
+    }
+    func contains(_ urls: [URL], inPlaylist p: Playlist) -> Bool {
+        !urls.isEmpty && urls.allSatisfy { p.items.contains(PlaybackStore.key($0)) }
     }
     func removeItems(at offsets: IndexSet, fromPlaylist id: UUID) {
         guard let i = playlists.firstIndex(where: { $0.id == id }) else { return }

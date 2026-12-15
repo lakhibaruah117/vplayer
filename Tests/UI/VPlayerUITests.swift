@@ -157,6 +157,16 @@ final class VPlayerUITests: XCTestCase {
         app.buttons["media_sample.mp4"].tap()
         app.buttons["media_sample.mkv"].tap()
         sleep(1); shot("16_multiselect")
+        let add = app.buttons["selectionAddToPlaylist"]
+        XCTAssertTrue(add.waitForExistence(timeout: 5))
+        add.tap()
+        let field = app.textFields["newPlaylistInlineField"]
+        XCTAssertTrue(field.waitForExistence(timeout: 5), "playlist picker did not open")
+        field.tap(); field.typeText("Picked")
+        app.buttons["createPlaylistInline"].tap()
+        sleep(2)
+        tab("Playlists")
+        XCTAssertTrue(app.buttons["playlist_Picked"].waitForExistence(timeout: 5), "playlist not created from selection")
     }
 
     func testNetworkAndTeraboxBrowser() {
@@ -169,5 +179,86 @@ final class VPlayerUITests: XCTestCase {
         app.buttons["teraboxCaught"].tap()
         XCTAssertTrue(app.navigationBars["Caught videos"].waitForExistence(timeout: 5))
         shot("18_terabox_caught")
+    }
+
+    // MARK: Layout audit — screenshots of every screen with portrait / landscape / audio / UUID-named media
+    func tapIf(_ e: XCUIElement, _ t: TimeInterval = 5) -> Bool {
+        guard e.waitForExistence(timeout: t) else { return false }
+        if e.isHittable { e.tap(); return true }
+        return false
+    }
+    func back() {
+        let b = app.navigationBars.buttons.element(boundBy: 0)
+        if b.exists && b.isHittable { b.tap() }
+        sleep(1)
+    }
+
+    func testLayoutAuditScreens() {
+        continueAfterFailure = true
+        app.terminate()
+        app.launchArguments = ["-uitest", "-reset", "-auditSeed"]
+        app.launch()
+        sleep(3)
+        tab("Library"); sleep(2); shot("A01_library")
+        app.swipeUp(); sleep(1); shot("A02_library_scrolled"); app.swipeDown(); app.swipeDown()
+
+        if tapIf(app.buttons["folder_All Videos"]) {
+            sleep(3); shot("A03_allvideos_current")
+            if tapIf(app.buttons["gridListToggle"]) { sleep(2); shot("A04_allvideos_toggled") }
+            app.swipeUp(); sleep(1); shot("A05_allvideos_toggled_scrolled")
+            app.swipeDown(); app.swipeDown(); sleep(1)
+            if tapIf(app.buttons["gridListToggle"]) { sleep(2); shot("A06_allvideos_back") }
+            if tapIf(app.buttons["typeFilterMenu"]) { sleep(1); shot("A07_type_filter_menu"); app.tap() ; sleep(1) }
+            back()
+        }
+        if tapIf(app.buttons["folder_Photos"]) { sleep(2); shot("A08_photos"); back() }
+        if tapIf(app.buttons["folder_Audit Mix"]) {
+            sleep(3); shot("A09_audit_folder")
+            if tapIf(app.buttons["gridListToggle"]) { sleep(2); shot("A10_audit_folder_toggled") }
+            app.swipeUp(); sleep(1); shot("A11_audit_folder_scrolled")
+            app.swipeDown(); sleep(1)
+            // long-press → context menu with Add to playlist
+            let cell = app.buttons["media_landscape_wide.mp4"]
+            if cell.waitForExistence(timeout: 5) {
+                cell.press(forDuration: 1.2); sleep(1); shot("A12_context_menu")
+                if tapIf(app.buttons["addToPlaylist"], 3) { sleep(2); shot("A13_add_to_playlist_sheet"); if app.buttons["Cancel"].exists { app.buttons["Cancel"].tap() } }
+                else { app.tap() }
+                sleep(1)
+            }
+            // player
+            if tapIf(app.buttons["media_portrait.mp4"]) {
+                sleep(4); shot("A14_player_portrait_video")
+                if tapIf(app.buttons["playerMoreMenu"], 3) { sleep(1); shot("A15_player_more_menu")
+                    if tapIf(app.buttons["Add to playlist…"], 2) { sleep(2); shot("A16_player_add_to_playlist"); if app.buttons["Cancel"].exists { app.buttons["Cancel"].tap() } }
+                    else { app.tap() }
+                }
+                sleep(1)
+                if app.buttons["nextButton"].exists { app.buttons["nextButton"].tap(); sleep(3); shot("A17_player_next") }
+                if tapIf(app.buttons["fullscreenButton"], 3) { sleep(3); shot("A18_player_fullscreen")
+                    if tapIf(app.buttons["queueButton"], 2) { sleep(2); shot("A19_up_next_sheet"); app.swipeDown(); sleep(1) }
+                    if !tapIf(app.buttons["exitFullscreenButton"], 2) { _ = tapIf(app.buttons["exitFullscreen"], 2) }
+                    sleep(2); shot("A20_player_after_fullscreen")
+                }
+                app.swipeUp(); sleep(1); shot("A21_player_upnext_scrolled")
+                if app.buttons["playerCloseBottom"].exists { app.buttons["playerCloseBottom"].tap() }
+            }
+            back()
+        }
+        tab("Playlists"); sleep(2); shot("A22_playlists")
+        if tapIf(app.buttons["playlist_Audit Mix"]) {
+            sleep(2); shot("A23_playlist_detail")
+            if tapIf(app.buttons["playlistAddVideos"]) {
+                sleep(3); shot("A24_add_videos_sheet")
+                if tapIf(app.buttons["addVideosSelectAll"], 2) { sleep(1); shot("A25_add_videos_selected") }
+                if app.buttons["Cancel"].exists { app.buttons["Cancel"].tap() }
+            }
+            back()
+        }
+        tab("Sources"); sleep(2); shot("A26_sources")
+        app.swipeUp(); sleep(1); shot("A27_sources_scrolled")
+        tab("Network"); sleep(1); shot("A28_network")
+        if tapIf(app.buttons["openTeraboxBrowser"]) { sleep(6); shot("A29_terabox"); back() }
+        tab("Settings"); sleep(1); shot("A30_settings")
+        app.swipeUp(); sleep(1); shot("A31_settings_scrolled")
     }
 }

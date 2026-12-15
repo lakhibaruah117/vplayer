@@ -1,6 +1,12 @@
 import SwiftUI
 import WebKit
 
+/// A sign-in popup (window.open) shown in its own sheet so Google / Apple login keeps its opener.
+struct AuthPopup: Identifiable {
+    let id = UUID()
+    let webView: WKWebView
+}
+
 struct CaughtVideo: Identifiable, Equatable {
     let id = UUID()
     var url: URL
@@ -20,7 +26,9 @@ final class TeraboxModel: NSObject, ObservableObject {
     @Published var progress: Double = 0
     @Published var currentURL: String = ""
     @Published var status: String?
+    @Published var popup: AuthPopup?
     let webView: WKWebView
+    private let refresher = UIRefreshControl()
     private var kvo: [NSKeyValueObservation] = []
     private var pendingWebDownloadName: [ObjectIdentifier: (String, String?)] = [:]
 
@@ -28,18 +36,35 @@ final class TeraboxModel: NSObject, ObservableObject {
     // In desktop mode: force a wide viewport the page can be zoomed out of, and undo overflow-x:hidden so sideways scroll works.
     static let desktopFitJS = """
     (function(){ if (!/Macintosh/.test(navigator.userAgent)) return;
+      if (!/terabox|1024tera|nephobox|teraboxapp/i.test(location.hostname)) return;
       var m=document.querySelector('meta[name=viewport]'); if(!m){m=document.createElement('meta');m.name='viewport';document.head.appendChild(m);}
       m.content='width=1280, initial-scale=0.3, minimum-scale=0.1, maximum-scale=5, user-scalable=yes';
       var st=document.createElement('style'); st.textContent='html,body{overflow-x:auto !important; overflow-y:auto !important; touch-action:auto !important;}';
       document.head.appendChild(st); })();
     """
-    static let desktopUA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15"
-    static let mobileUA = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1"
+    // Real Safari user agents (no "wv"/app tokens) so Google sign-in doesn't flag the page as an embedded webview.
+    static let desktopUA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.5 Safari/605.1.15"
+    static let mobileUA = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.5 Mobile/15E148 Safari/604.1"
+    var currentUA: String { AppSettings.shared.teraboxDesktopMode ? Self.desktopUA : Self.mobileUA }
+
+    /// Sign-in / identity hosts: never intercept, never treat as downloads.
+    static func isAuthHost(_ u: URL) -> Bool {
+        let h = u.host?.lowercased() ?? ""
+        return ["accounts.google.com", "accounts.youtube.com", "oauth2.googleapis.com", "apis.google.com", "ssl.gstatic.com", "www.gstatic.com",
+                "appleid.apple.com", "idmsa.apple.com", "www.facebook.com", "m.facebook.com", "facebook.com", "gsi.gstatic.com"].contains(h)
+            || h.hasSuffix(".google.com") && h.hasPrefix("accounts")
+    }
+    /// Schemes the browser must let through (auth flows use about:blank and javascript: during popups).
+    static func isAllowedScheme(_ s: String?) -> Bool {
+        guard let s = s?.lowercased() else { return true }
+        return ["http", "https", "about", "blob", "data", "javascript"].contains(s)
+    }
 
     /// Hooks fetch/XHR and reports any JSON object carrying a `dlink` (Terabox file API),
     /// keeping server_filename and path so the original names/folders are preserved.
     static let hookJS = """
     (function(){
+      if (!/terabox|1024tera|nephobox|teraboxapp|teraboxcdn/i.test(location.hostname)) return;
       if (window.__vpHooked) return; window.__vpHooked = true;
       function post(o){ try { window.webkit.messageHandlers.vp.postMessage(o); } catch(e){} }
       function scan(obj, depth){
@@ -65,7 +90,8 @@ final class TeraboxModel: NSObject, ObservableObject {
 
     override init() {
         let cfg = WKWebViewConfiguration()
-        cfg.websiteDataStore = .default()
+        cfg.websiteDataStore = .default()   // persistent cookies (login survives restarts)
+        cfg.preferences.javaScriptCanOpenWindowsAutomatically = true
         cfg.allowsInlineMediaPlayback = true
         cfg.mediaTypesRequiringUserActionForPlayback = []
         let uc = WKUserContentController()
@@ -85,6 +111,10 @@ final class TeraboxModel: NSObject, ObservableObject {
         webView.allowsBackForwardNavigationGestures = !AppSettings.shared.teraboxDesktopMode
         webView.customUserAgent = AppSettings.shared.teraboxDesktopMode ? Self.desktopUA : Self.mobileUA
         webView.accessibilityIdentifier = "teraboxWebView"
+        refresher.tintColor = .white
+        refresher.addTarget(self, action: #selector(pullToRefresh), for: .valueChanged)
+        webView.scrollView.refreshControl = refresher
+        webView.scrollView.bounces = true
         kvo.append(webView.observe(\.canGoBack) { [weak self] w, _ in DispatchQueue.main.async { self?.canGoBack = w.canGoBack } })
         kvo.append(webView.observe(\.canGoForward) { [weak self] w, _ in DispatchQueue.main.async { self?.canGoForward = w.canGoForward } })
         kvo.append(webView.observe(\.isLoading) { [weak self] w, _ in DispatchQueue.main.async { self?.isLoading = w.isLoading } })
@@ -101,12 +131,37 @@ final class TeraboxModel: NSObject, ObservableObject {
         if let u = URL(string: t) { webView.load(URLRequest(url: u)) }
     }
     func goHome() { webView.load(URLRequest(url: Self.home)) }
-    func setDesktop(_ on: Bool) {
+    @objc private func pullToRefresh() {
+        if webView.url == nil { goHome() } else { webView.reload() }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 8) { [weak self] in self?.refresher.endRefreshing() }
+    }
+    /// Switches to the mobile site (whose login page is lighter) and opens the Terabox login.
+    func loginInMobileMode() {
+        if AppSettings.shared.teraboxDesktopMode { setDesktop(false, reload: false) }
+        webView.load(URLRequest(url: URL(string: "https://www.terabox.com/wap/outlogin/login")!))
+    }
+    /// Signs out of Terabox (and any Google session used for it) by clearing this browser's cookies and site data.
+    func clearLogin() {
+        popup = nil
+        let store = webView.configuration.websiteDataStore
+        store.removeData(ofTypes: WKWebsiteDataStore.allWebsiteDataTypes(), modifiedSince: .distantPast) { [weak self] in
+            DispatchQueue.main.async {
+                HTTPCookieStorage.shared.cookies?.filter { Self.isTeraboxOrAuthDomain($0.domain) }.forEach(HTTPCookieStorage.shared.deleteCookie)
+                self?.status = "Terabox login & cookies cleared"
+                self?.goHome()
+            }
+        }
+    }
+    static func isTeraboxOrAuthDomain(_ d: String) -> Bool {
+        let d = d.lowercased()
+        return d.contains("terabox") || d.contains("1024tera") || d.contains("google") || d.contains("nephobox")
+    }
+    func setDesktop(_ on: Bool, reload: Bool = true) {
         AppSettings.shared.teraboxDesktopMode = on
         webView.customUserAgent = on ? Self.desktopUA : Self.mobileUA
         webView.allowsBackForwardNavigationGestures = !on
         webView.configuration.defaultWebpagePreferences.preferredContentMode = on ? .desktop : .mobile
-        webView.reload()
+        if reload { webView.reload() }
     }
 
     static func looksLikeTeraboxFileHost(_ u: URL) -> Bool {
@@ -175,6 +230,12 @@ final class WeakScriptHandler: NSObject, WKScriptMessageHandler {
 extension TeraboxModel: WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate {
     func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction, decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
         guard let u = navigationAction.request.url else { decisionHandler(.allow); return }
+        // Sign-in pages and the popup window: let everything through (no download catching, no scheme blocking
+        // beyond app-store links), otherwise the OAuth handshake breaks and the login restarts.
+        if Self.isAuthHost(u) || webView !== self.webView || ["about", "javascript", "data"].contains(u.scheme?.lowercased() ?? "") {
+            if let s = u.scheme, !Self.isAllowedScheme(s) || u.host?.contains("apps.apple.com") == true { decisionHandler(.cancel); return }
+            decisionHandler(.allow); return
+        }
         if u.scheme == "blob" && navigationAction.shouldPerformDownload { decisionHandler(.download); return }
         if navigationAction.shouldPerformDownload || (TeraboxModel.isVideoName(u.lastPathComponent) && u.scheme?.hasPrefix("http") == true) {
             decisionHandler(.cancel)
@@ -182,13 +243,14 @@ extension TeraboxModel: WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate {
             return
         }
         // Block app-store / app-scheme redirects that the mobile site pushes
-        if let s = u.scheme, !["http", "https", "about", "blob", "data"].contains(s) { decisionHandler(.cancel); return }
+        if let s = u.scheme, !Self.isAllowedScheme(s) { decisionHandler(.cancel); return }
         if u.host?.contains("apps.apple.com") == true { decisionHandler(.cancel); status = "Blocked App Store redirect – try Desktop mode"; return }
         decisionHandler(.allow)
     }
 
     func webView(_ webView: WKWebView, decidePolicyFor navigationResponse: WKNavigationResponse, decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {
         let r = navigationResponse.response
+        if webView !== self.webView || (r.url.map(Self.isAuthHost) ?? false) { decisionHandler(.allow); return }
         let mime = r.mimeType?.lowercased() ?? ""
         let name = r.suggestedFilename ?? ""
         let http = r as? HTTPURLResponse
@@ -215,13 +277,52 @@ extension TeraboxModel: WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate {
     func downloadDidFinish(_ download: WKDownload) { DownloadManager.shared.webDownloadFinished(download, error: nil) }
     func download(_ download: WKDownload, didFailWithError error: Error, resumeData: Data?) { DownloadManager.shared.webDownloadFinished(download, error: error) }
 
+    /// window.open (Google / Apple sign-in): return a real child webview built from WebKit's configuration
+    /// (same process pool and persistent data store) so the popup keeps `window.opener` and can hand the
+    /// login back to Terabox. Loading it in the main view instead made the login restart after the password.
     func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration, for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
-        if navigationAction.targetFrame == nil { webView.load(navigationAction.request) }
-        return nil
+        if let existing = popup?.webView, webView === existing {
+            // a popup opening another window: keep it in the same sheet
+            existing.load(navigationAction.request); return nil
+        }
+        let child = WKWebView(frame: .zero, configuration: configuration)
+        child.customUserAgent = webView.customUserAgent ?? currentUA
+        child.navigationDelegate = self
+        child.uiDelegate = self
+        child.allowsBackForwardNavigationGestures = true
+        child.accessibilityIdentifier = "teraboxPopup"
+        DispatchQueue.main.async { self.popup = AuthPopup(webView: child) }
+        return child
+    }
+    func webViewDidClose(_ webView: WKWebView) {
+        guard webView !== self.webView else { return }
+        closePopup(reloadParent: true)
+    }
+    func closePopup(reloadParent: Bool) {
+        guard popup != nil else { return }
+        popup = nil
+        guard reloadParent else { return }
+        // give Terabox a moment to finish its own post-login navigation, then refresh to show the logged-in state
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
+            guard let self, !self.webView.isLoading else { return }
+            self.webView.reload()
+        }
+    }
+    func webView(_ webView: WKWebView, runJavaScriptAlertPanelWithMessage message: String, initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping () -> Void) {
+        DispatchQueue.main.async { self.status = message }
+        completionHandler()
+    }
+    func webView(_ webView: WKWebView, runJavaScriptConfirmPanelWithMessage message: String, initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping (Bool) -> Void) {
+        completionHandler(true)
     }
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-        webView.evaluateJavaScript(Self.hookJS, completionHandler: nil)
+        if webView === self.webView {
+            refresher.endRefreshing()
+            webView.evaluateJavaScript(Self.hookJS, completionHandler: nil)
+        }
     }
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) { if webView === self.webView { refresher.endRefreshing() } }
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) { if webView === self.webView { refresher.endRefreshing() } }
 }
 
 struct WebViewHost: UIViewRepresentable {
@@ -240,6 +341,7 @@ struct TeraboxBrowserView: View {
     @State private var showCaught = false
     @State private var showDownloads = false
     @State private var loadedOnce = false
+    @State private var confirmClear = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -283,6 +385,8 @@ struct TeraboxBrowserView: View {
         .toolbar {
             Menu {
                 Toggle("Desktop site", isOn: Binding(get: { settings.teraboxDesktopMode }, set: { m.setDesktop($0) }))
+                Button { m.loginInMobileMode() } label: { Label("Login in mobile mode", systemImage: "iphone") }
+                Button(role: .destructive) { confirmClear = true } label: { Label("Clear Terabox login/cookies", systemImage: "trash") }
                 Button("Open terabox.com") { m.open("https://www.terabox.com/") }
                 Button("Open 1024terabox.com") { m.open("https://www.1024terabox.com/") }
                 Button("My files (after login)") { m.open("https://www.terabox.com/main?category=all") }
@@ -299,11 +403,24 @@ struct TeraboxBrowserView: View {
                   primaryButton: .default(Text("Download")) { m.download(v) },
                   secondaryButton: .default(Text("Stream")) { m.stream(v, presenter: presenter) })
         }
+        .confirmationDialog("Sign out of Terabox?", isPresented: $confirmClear, titleVisibility: .visible) {
+            Button("Clear login & cookies", role: .destructive) { m.clearLogin() }
+            Button("Cancel", role: .cancel) {}
+        } message: { Text("Clears this browser's cookies and saved site data. Your downloads stay.") }
+        .sheet(item: $m.popup, onDismiss: { m.closePopup(reloadParent: true) }) { p in
+            NavigationStack {
+                WebViewHost(webView: p.webView)
+                    .ignoresSafeArea(edges: .bottom)
+                    .navigationTitle("Sign in").navigationBarTitleDisplayMode(.inline)
+                    .toolbar { Button("Close") { m.closePopup(reloadParent: true) } }
+            }
+        }
         .sheet(isPresented: $showCaught) {
             NavigationStack {
                 List {
                     if m.caught.isEmpty {
                         Text("Open a share link, log in if asked, then tap Download (or play the video). Caught video links appear here.").foregroundColor(.secondary)
+                        Text("Login tip: if Google sign-in keeps restarting, use ••• › Login in mobile mode, or log in with your Terabox email & password.").font(.caption).foregroundColor(.secondary)
                     }
                     ForEach(m.caught) { v in
                         VStack(alignment: .leading, spacing: 6) {

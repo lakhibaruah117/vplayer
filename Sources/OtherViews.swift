@@ -21,11 +21,11 @@ struct PlaylistsView: View {
                 ForEach(library.playlists) { p in
                     NavigationLink(value: p.id) {
                         HStack(spacing: 12) {
-                            if let first = library.urls(of: p).first { ThumbView(url: first, cornerRadius: 8).frame(width: 96, height: 54) }
-                            else { RoundedRectangle(cornerRadius: 8).fill(Color.cardVP).frame(width: 96, height: 54).overlay(Image(systemName: "music.note.list").foregroundColor(.secondary)) }
-                            VStack(alignment: .leading) {
-                                Text(p.name).font(.headline)
-                                Text("\(p.items.count) videos").font(.caption).foregroundColor(.secondary)
+                            if let first = library.urls(of: p).first { ThumbBox(url: first, cornerRadius: 8).frame(width: 120, height: 68) }
+                            else { RoundedRectangle(cornerRadius: 8).fill(Color.cardVP).frame(width: 120, height: 68).overlay(Image(systemName: "music.note.list").foregroundColor(.secondary)) }
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(p.name).font(.headline).lineLimit(2)
+                                Text(p.items.count == 1 ? "1 video" : "\(p.items.count) videos").font(.caption).foregroundColor(.secondary)
                             }
                         }
                     }
@@ -40,6 +40,7 @@ struct PlaylistsView: View {
             .scrollContentBackground(.hidden)
             .background(Color.bgVP.ignoresSafeArea())
             .navigationTitle("Playlists")
+            .refreshable { await library.rescan() }
             .navigationDestination(for: UUID.self) { id in PlaylistDetailView(id: id) }
             .toolbar { Button { name = ""; creating = true } label: { Image(systemName: "plus") }.accessibilityIdentifier("newPlaylistButton") }
             .alert("New playlist", isPresented: $creating) {
@@ -69,26 +70,32 @@ struct PlaylistDetailView: View {
             List {
                 Section {
                     HStack(spacing: 12) {
-                        Button { presenter.play(urls, index: 0, repeatAll: repeatAll, title: nil) } label: { Label("Play", systemImage: "play.fill").frame(maxWidth: .infinity) }
+                        Button { presenter.play(urls, index: 0, repeatAll: repeatAll, title: nil) } label: { Label("Play", systemImage: "play.fill").frame(maxWidth: .infinity, minHeight: 34) }
                             .buttonStyle(.borderedProminent).accessibilityIdentifier("playlistPlay")
-                        Button { presenter.play(urls.shuffled(), index: 0, shuffle: true, repeatAll: repeatAll) } label: { Label("Shuffle", systemImage: "shuffle").frame(maxWidth: .infinity) }
+                        Button { presenter.play(urls.shuffled(), index: 0, shuffle: true, repeatAll: repeatAll) } label: { Label("Shuffle", systemImage: "shuffle").frame(maxWidth: .infinity, minHeight: 34) }
                             .buttonStyle(.bordered)
                     }
                     .tint(.accentVP).disabled(urls.isEmpty)
-                    Toggle(isOn: $repeatAll) { Label("Repeat playlist", systemImage: "repeat") }
+                    .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0))
+                    .listRowBackground(Color.clear)
+                    .listRowSeparator(.hidden)
                 }
-                .listRowBackground(Color.clear)
-                Section("\(urls.count) videos") {
+                Section {
+                    Toggle(isOn: $repeatAll) { Label("Repeat playlist", systemImage: "repeat") }.tint(.accentVP)
+                }
+                Section(urls.count == 1 ? "1 video" : "\(urls.count) videos") {
                     ForEach(Array(urls.enumerated()), id: \.offset) { i, u in
                         Button { presenter.play(urls, index: i, repeatAll: repeatAll) } label: {
                             HStack(spacing: 12) {
-                                ThumbView(url: u, cornerRadius: 6).frame(width: 96, height: 54)
+                                ThumbBox(url: u, cornerRadius: 6).frame(width: 120, height: 68)
                                 VStack(alignment: .leading, spacing: 3) {
-                                    Text(u.deletingPathExtension().lastPathComponent).font(.subheadline).lineLimit(2)
+                                    Text(library.displayName(for: u)).font(.subheadline).lineLimit(2)
                                     if let d = PlaybackStore.shared.duration(u) { Text(Fmt.time(d)).font(.caption).foregroundColor(.secondary) }
                                     if u.isFileURL && !FileManager.default.fileExists(atPath: u.path) { Text("Missing file").font(.caption).foregroundColor(.red) }
                                 }
+                                Spacer(minLength: 0)
                             }
+                            .frame(height: 72)
                         }
                     }
                     .onMove { library.moveItems(from: $0, to: $1, inPlaylist: id) }
@@ -97,39 +104,11 @@ struct PlaylistDetailView: View {
                 }
             }
             .navigationTitle(p.name)
+            .refreshable { await library.rescan() }
             .toolbar { EditButton() }
             .sheet(isPresented: $adding) { AddVideosSheet(playlistID: id) }
         } else {
             Text("Playlist deleted").foregroundColor(.secondary)
-        }
-    }
-}
-
-struct AddVideosSheet: View {
-    let playlistID: UUID
-    @EnvironmentObject var library: LibraryStore
-    @Environment(\.dismiss) private var dismiss
-    @State private var picked = Set<URL>()
-    var body: some View {
-        NavigationStack {
-            List(library.sorted(library.allItems, by: .name)) { item in
-                Button {
-                    if picked.contains(item.url) { picked.remove(item.url) } else { picked.insert(item.url) }
-                } label: {
-                    HStack {
-                        ThumbView(url: item.url, cornerRadius: 6).frame(width: 80, height: 45)
-                        Text(item.name).lineLimit(2)
-                        Spacer()
-                        Image(systemName: picked.contains(item.url) ? "checkmark.circle.fill" : "circle").foregroundColor(.accentVP)
-                    }
-                }
-                .accessibilityIdentifier("pick_\(item.fileName)")
-            }
-            .navigationTitle("Add videos").navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
-                ToolbarItem(placement: .confirmationAction) { Button("Add (\(picked.count))") { library.add(Array(picked), toPlaylist: playlistID); dismiss() }.accessibilityIdentifier("addPickedButton") }
-            }
         }
     }
 }
@@ -144,6 +123,7 @@ struct SourcesView: View {
     @State private var pickMode: PickMode = .linkFiles
     @State private var busy: String?
     @State private var lastAdded: [URL] = []
+    @State private var linkingFolder = false
 
     var body: some View {
         NavigationStack {
@@ -153,7 +133,7 @@ struct SourcesView: View {
                         .accessibilityIdentifier("photosSource")
                     Button { pick(.linkFiles) } label: { sourceRow("doc.fill", "Files", "Add videos from Files, iCloud Drive, USB — linked in place, no copy") }
                         .accessibilityIdentifier("filesSource")
-                    Button { pick(.linkFolder) } label: { sourceRow("folder.badge.plus", "Link a folder", "Keep a whole Files folder (e.g. Downloads) in your library — subfolders included, no copy") }
+                    Button { linkingFolder = true } label: { sourceRow("folder.badge.plus", "Link a folder", "Pick On My iPhone, Downloads or your Terabox folder once — all its videos (subfolders too) show in All Videos, no copy") }
                         .accessibilityIdentifier("linkFolderSource")
                     Button {
                         if let u = URL(string: "shareddocuments://" + Paths.documents.path) { UIApplication.shared.open(u) }
@@ -171,16 +151,32 @@ struct SourcesView: View {
                         }
                     }
                 }
-                Section("Linked folders") {
+                Section {
                     if library.linkedFolderEntries.isEmpty { Text("None yet. Tap “Link a folder”.").foregroundColor(.secondary) }
                     ForEach(library.linkedFolderEntries) { lf in
                         if let u = library.url(for: lf) {
-                            NavigationLink(value: FolderItem(url: u)) { Label(lf.name, systemImage: "link") }
+                            NavigationLink(value: FolderItem(url: u)) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Label(lf.name, systemImage: "link")
+                                    Text("\(library.videoCount(linked: lf)) videos").font(.caption).foregroundColor(.secondary)
+                                }
+                            }
+                            .contextMenu {
+                                Button(role: .destructive) { library.removeLinked(lf) } label: { Label("Remove link (keeps files)", systemImage: "minus.circle") }
+                            }
+                            .swipeActions { Button(role: .destructive) { library.removeLinked(lf) } label: { Label("Remove", systemImage: "minus.circle") } }
                         } else {
-                            Label("\(lf.name) (unavailable)", systemImage: "exclamationmark.triangle").foregroundColor(.secondary)
+                            HStack {
+                                Label("\(lf.name) (unavailable)", systemImage: "exclamationmark.triangle").foregroundColor(.secondary)
+                                Spacer()
+                                Button("Remove", role: .destructive) { library.removeLinked(lf) }.buttonStyle(.borderless)
+                            }
                         }
                     }
-                    .onDelete { idx in idx.map { library.linkedFolderEntries[$0] }.forEach(library.removeLinked) }
+                    Button { linkingFolder = true } label: { Label(library.linkedFolderEntries.isEmpty ? "Link a folder" : "Link another folder", systemImage: "plus.circle") }
+                        .accessibilityIdentifier("linkAnotherFolder")
+                } header: { Text("Linked folders") } footer: {
+                    Text("Swipe or long-press to remove a link. Your files stay in Files. Pull down to rescan.")
                 }
                 if !library.linkedFileEntries.isEmpty {
                     Section {
@@ -199,6 +195,8 @@ struct SourcesView: View {
                 }
             }
             .navigationTitle("Sources")
+            .refreshable { await library.rescan() }
+            .linkFolderPicker(isPresented: $linkingFolder)
             .navigationDestination(for: FolderItem.self) { f in FolderBrowserView(dir: f.url) }
             .fileImporter(isPresented: $picking,
                           allowedContentTypes: pickMode == .linkFolder ? [.folder] : MediaFormats.importTypes + [.item],
@@ -364,6 +362,7 @@ struct SettingsView: View {
                     Button { showStorage = true } label: { LabeledContent("App storage", value: Fmt.bytes(library.storageUsed)) }
                         .foregroundColor(.primary)
                     LabeledContent("Videos (all sources)", value: "\(library.allItems.count)")
+                    Toggle("Hide duplicates (same video in Files and Photos)", isOn: $s.hideDuplicates).tint(.accentVP)
                     Button("Clear thumbnail cache") { Thumbnails.shared.clearAll(); cleared = true }
                     Button("Clear watch history", role: .destructive) { PlaybackStore.shared.clearRecents(); library.refreshToken = UUID() }
                 }

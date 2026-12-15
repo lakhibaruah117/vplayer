@@ -3,11 +3,41 @@ import AVKit
 import MediaPlayer
 import UniformTypeIdentifiers
 
+/// Hosts the controller's single video view. Each SwiftUI layout (portrait, fullscreen, mini) gets its own
+/// holder that claims the shared container when it is on screen, so switching layouts never leaves the
+/// video detached (that showed as a black video area, e.g. with VLC while paused).
+final class VideoHolderView: UIView {
+    weak var controller: PlayerController?
+    private var lastSize: CGSize = .zero
+    override init(frame: CGRect) { super.init(frame: frame); backgroundColor = .black; clipsToBounds = true }
+    required init?(coder: NSCoder) { fatalError() }
+    func claim() {
+        guard let c = controller, window != nil else { return }
+        let v = c.container
+        if v.superview !== self { addSubview(v) }
+        if v.frame != bounds { v.frame = bounds }
+    }
+    override func didMoveToWindow() { super.didMoveToWindow(); claim() }
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        claim()
+        if bounds.size != lastSize, bounds.width > 0 {
+            lastSize = bounds.size
+            controller?.containerResized()
+        }
+    }
+}
+
 struct VideoSurface: UIViewRepresentable {
     let controller: PlayerController
-    func makeUIView(context: Context) -> PlayerContainerView { controller.container }
-    func updateUIView(_ uiView: PlayerContainerView, context: Context) {
-        DispatchQueue.main.async { controller.containerResized() }
+    func makeUIView(context: Context) -> VideoHolderView {
+        let h = VideoHolderView()
+        h.controller = controller
+        return h
+    }
+    func updateUIView(_ uiView: VideoHolderView, context: Context) {
+        uiView.controller = controller
+        uiView.setNeedsLayout()
     }
 }
 
@@ -65,13 +95,16 @@ struct GestureLayer: UIViewRepresentable {
         dbl.numberOfTapsRequired = 2
         let single = UITapGestureRecognizer(target: c, action: #selector(Coordinator.single(_:)))
         single.require(toFail: dbl)
+        // Only touches that land on the bare video reach these recognizers (see shouldReceive), and they never
+        // hold back touches, so the play / skip buttons react on the first tap without waiting for a double tap.
+        for g in [dbl, single] { g.delaysTouchesEnded = false; g.delaysTouchesBegan = false; g.cancelsTouchesInView = false }
         let long = UILongPressGestureRecognizer(target: c, action: #selector(Coordinator.long(_:)))
         long.minimumPressDuration = 0.45
         long.allowableMovement = 12
         let pan = UIPanGestureRecognizer(target: c, action: #selector(Coordinator.pan(_:)))
         pan.maximumNumberOfTouches = 1
         let pinch = UIPinchGestureRecognizer(target: c, action: #selector(Coordinator.pinch(_:)))
-        [dbl, single, long, pan, pinch].forEach { v.addGestureRecognizer($0) }
+        [dbl, single, long, pan, pinch].forEach { $0.delegate = c; v.addGestureRecognizer($0) }
         c.lockable = [dbl, long, pan, pinch]
         return v
     }
@@ -80,8 +113,12 @@ struct GestureLayer: UIViewRepresentable {
         context.coordinator.lockable.forEach { $0.isEnabled = enabled }
     }
 
-    final class Coordinator: NSObject {
+    final class Coordinator: NSObject, UIGestureRecognizerDelegate {
         var parent: GestureLayer
+        func gestureRecognizer(_ g: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+            guard let v = touch.view else { return true }
+            return v === g.view || !(v is UIControl)
+        }
         var kind: PanKind = .none
         var lockable: [UIGestureRecognizer] = []
         init(_ p: GestureLayer) { parent = p }
@@ -142,14 +179,48 @@ final class ScrubPreviewer: ObservableObject {
 }
 
 enum Orientation {
-    static func set(landscape: Bool) {
-        guard let scene = UIApplication.shared.connectedScenes.first(where: { $0.activationState == .foregroundActive }) as? UIWindowScene ?? UIApplication.shared.connectedScenes.first as? UIWindowScene else { return }
-        scene.requestGeometryUpdate(.iOS(interfaceOrientations: landscape ? .landscapeRight : .portrait)) { _ in }
-        scene.keyWindow?.rootViewController?.setNeedsUpdateOfSupportedInterfaceOrientations()
+    /// What the app delegate allows right now. A forced fullscreen locks to landscape until the phone is
+    /// physically turned sideways (then rotating back to portrait exits fullscreen, like YouTube); leaving
+    /// fullscreen locks to portrait until the phone is held upright again.
+    static var lock: UIInterfaceOrientationMask = .allButUpsideDown
+    private static var observer: NSObjectProtocol?
+
+    static var scene: UIWindowScene? {
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        return scenes.first { $0.activationState == .foregroundActive } ?? scenes.first
     }
-    static var isLandscape: Bool {
-        (UIApplication.shared.connectedScenes.first as? UIWindowScene)?.interfaceOrientation.isLandscape ?? false
+
+    static func set(landscape: Bool, completion: ((Bool) -> Void)? = nil) {
+        lock = landscape ? .landscape : .portrait
+        guard let scene else { completion?(false); return }
+        for w in scene.windows { w.rootViewController?.setNeedsUpdateOfSupportedInterfaceOrientations() }
+        var failed = false
+        scene.requestGeometryUpdate(.iOS(interfaceOrientations: landscape ? .landscapeRight : .portrait)) { error in
+            failed = true
+            print("orientation request failed:", error)
+            DispatchQueue.main.async { completion?(false) }
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
+            if !failed { completion?(scene.interfaceOrientation.isLandscape == landscape) }
+        }
     }
+
+    /// Releases the lock once the device's physical orientation matches what we forced.
+    static func startObserving() {
+        UIDevice.current.beginGeneratingDeviceOrientationNotifications()
+        observer = NotificationCenter.default.addObserver(forName: UIDevice.orientationDidChangeNotification, object: nil, queue: .main) { _ in
+            let d = UIDevice.current.orientation
+            if lock == .landscape && d.isLandscape { unlock() }
+            else if lock == .portrait && d == .portrait { unlock() }
+        }
+    }
+    static func unlock() {
+        guard lock != .allButUpsideDown else { return }
+        lock = .allButUpsideDown
+        scene?.windows.forEach { $0.rootViewController?.setNeedsUpdateOfSupportedInterfaceOrientations() }
+    }
+
+    static var isLandscape: Bool { scene?.interfaceOrientation.isLandscape ?? false }
 }
 
 struct PlayerView: View {
@@ -159,7 +230,7 @@ struct PlayerView: View {
     @Binding var minimized: Bool
     var onClose: () -> Void
 
-    @State private var showControls = true
+    @State private var showControls = TestSupport.isUITest
     @State private var locked = false
     @State private var hideWork: DispatchWorkItem?
     @State private var hud: String?
@@ -179,6 +250,9 @@ struct PlayerView: View {
     @State private var holding2x = false
     @State private var rateBeforeHold: Float = 1
     @State private var miniDrag: CGFloat = 0
+    @State private var addRequest: PlaylistAddRequest?
+    /// Fullscreen without rotating (portrait videos, or if the system refuses to rotate).
+    @State private var portraitFullscreen = false
 
     init(request: PlaybackRequest, minimized: Binding<Bool>, onClose: @escaping () -> Void) {
         _c = StateObject(wrappedValue: PlayerController(request: request))
@@ -193,7 +267,7 @@ struct PlayerView: View {
             let landscape = geo.size.width > geo.size.height
             Group {
                 if minimized { miniBar }
-                else if landscape { videoBox(embedded: false).ignoresSafeArea() }
+                else if landscape || portraitFullscreen { videoBox(embedded: false).ignoresSafeArea().background(Color.black.ignoresSafeArea()) }
                 else { portraitLayout(geo) }
             }
         }
@@ -201,15 +275,36 @@ struct PlayerView: View {
         .persistentSystemOverlays(minimized ? .automatic : .hidden)
         .preferredColorScheme(.dark)
         .onAppear { c.start(); scrub.setURL(c.currentURL); scheduleHide(); UIApplication.shared.isIdleTimerDisabled = true }
-        .onDisappear { c.close(); UIApplication.shared.isIdleTimerDisabled = false; if Orientation.isLandscape { Orientation.set(landscape: false) } }
+        .onDisappear { c.close(); UIApplication.shared.isIdleTimerDisabled = false; if Orientation.isLandscape { Orientation.set(landscape: false) } else { Orientation.unlock() } }
         .onChange(of: c.index) { _, _ in scrub.setURL(c.currentURL) }
-        .onChange(of: minimized) { _, m in if m && Orientation.isLandscape { Orientation.set(landscape: false) } }
+        .onChange(of: minimized) { _, m in if m { portraitFullscreen = false; if Orientation.isLandscape { Orientation.set(landscape: false) } } }
         .sheet(isPresented: $showTracks) { TracksSheet(c: c, showSubImporter: $showSubImporter).presentationDetents([.medium, .large]) }
         .sheet(isPresented: $showQueue) { NavigationStack { UpNextList(c: c).navigationTitle("Up next").navigationBarTitleDisplayMode(.inline) }.presentationDetents([.medium, .large]) }
-        .sheet(isPresented: $showSettings) { PlayerSettingsSheet(c: c, showTracks: $showTracks).presentationDetents([.medium, .large]) }
+        .sheet(isPresented: $showSettings) {
+            PlayerSettingsSheet(c: c, showTracks: $showTracks, onAddToPlaylist: { addCurrentToPlaylist() }).presentationDetents([.medium, .large])
+        }
+        .playlistPicker($addRequest)
         .fileImporter(isPresented: $showSubImporter, allowedContentTypes: [.item]) { r in
             if case .success(let u) = r { c.addExternalSubtitle(u) }
         }
+    }
+
+    /// Fullscreen button: landscape videos rotate the phone to landscape; portrait videos fill the screen upright.
+    private func enterFullscreen() {
+        let s = c.container.videoSize
+        if s.height > s.width * 1.05 { withAnimation(.easeInOut(duration: 0.2)) { portraitFullscreen = true }; return }
+        Orientation.set(landscape: true) { ok in
+            if !ok { withAnimation(.easeInOut(duration: 0.2)) { portraitFullscreen = true } }
+        }
+        kick()
+    }
+    private func exitFullscreen() {
+        if portraitFullscreen { withAnimation(.easeInOut(duration: 0.2)) { portraitFullscreen = false } }
+        if Orientation.isLandscape { Orientation.set(landscape: false) } else { Orientation.unlock() }
+    }
+
+    private func addCurrentToPlaylist() {
+        if let u = c.currentURL { addRequest = PlaylistAddRequest(urls: [u]) }
     }
 
     // MARK: Layouts
@@ -229,6 +324,18 @@ struct PlayerView: View {
                             .font(.caption).foregroundColor(.secondary)
                     }
                     Spacer()
+                    Menu {
+                        Button { addCurrentToPlaylist() } label: { Label("Add to playlist…", systemImage: "text.badge.plus") }
+                            .accessibilityIdentifier("playerAddToPlaylist")
+                        if c.playlist.count > 1 {
+                            Button { addRequest = PlaylistAddRequest(urls: c.playlist) } label: { Label("Add whole queue to playlist…", systemImage: "list.bullet.rectangle") }
+                        }
+                        Button { showSettings = true } label: { Label("Playback settings", systemImage: "gearshape") }
+                        Button { showTracks = true } label: { Label("Audio & subtitles", systemImage: "captions.bubble") }
+                        if let u = c.currentURL, u.isFileURL { ShareLink(item: u) { Label("Share", systemImage: "square.and.arrow.up") } }
+                    } label: { Image(systemName: "ellipsis").font(.title3).frame(width: 32, height: 32) }
+                        .accessibilityIdentifier("playerMoreMenu")
+                        .padding(.trailing, 6)
                     Button { withAnimation(.spring) { minimized = true } } label: { Image(systemName: "chevron.down").font(.title3) }
                         .accessibilityIdentifier("minimizeButton")
                     Button { onClose() } label: { Image(systemName: "xmark").font(.title3) }.padding(.leading, 10)
@@ -236,9 +343,9 @@ struct PlayerView: View {
                 }
                 controlRow
             }
-            .padding(.horizontal, 16).padding(.top, 12).padding(.bottom, 6)
-            Divider().overlay(Color.white.opacity(0.1))
-            HStack { Text("Up next").font(.subheadline.weight(.semibold)); Spacer()
+            .padding(.horizontal, 16).padding(.top, 14).padding(.bottom, 8)
+            Divider().overlay(Color.white.opacity(0.08))
+            HStack { Text("Up next").font(.headline); if c.playlist.count > 1 { Text("\(c.index + 1)/\(c.playlist.count)").font(.subheadline).foregroundColor(.secondary) }; Spacer()
                 if c.shuffle { Image(systemName: "shuffle").foregroundColor(.accentVP) }
                 if c.repeatAll { Image(systemName: "repeat").foregroundColor(.accentVP) }
             }.padding(.horizontal, 16).padding(.vertical, 8)
@@ -246,9 +353,10 @@ struct PlayerView: View {
         }
         .background(alignment: .top) {
             ZStack(alignment: .top) {
-                Color.bgVP
-                ambientGlow.frame(height: w * 9 / 16 + 160).clipped().allowsHitTesting(false)
-            }.ignoresSafeArea()
+                Color.bgVP.ignoresSafeArea()
+                // video area (and the status bar above it) stays pure black
+                Color.black.frame(height: w * 9 / 16).ignoresSafeArea(edges: .top)
+            }
         }
     }
 
@@ -346,10 +454,13 @@ struct PlayerView: View {
                         .overlay(RoundedRectangle(cornerRadius: 6).stroke(.white, lineWidth: 1.5)).padding(.bottom, 6)
                 }
                 seekRow(embedded: embedded)
-                if !embedded { controlRow.padding(.top, 2) }
             }
             .padding(.horizontal, embedded ? 10 : 20).padding(.vertical, embedded ? 4 : 10)
-            HStack(spacing: embedded ? 36 : 56) {
+            HStack(spacing: embedded ? 36 : 40) {
+                if !embedded {
+                    circleButton("backward.end.fill", size: 24, dim: 54, id: "centerPrev") { c.previous(); kick() }
+                        .disabled(!c.hasPrevious && c.position < 5).opacity(!c.hasPrevious && c.position < 5 ? 0.35 : 1)
+                }
                 circleButton("gobackward.\(Int(step))", size: embedded ? 22 : 30, dim: embedded ? 46 : 62, id: "centerBack") { c.skip(-step); flash(left: true); kick() }
                 Button { c.togglePlay(); kick() } label: {
                     Image(systemName: c.isPlaying ? "pause.fill" : "play.fill")
@@ -357,6 +468,10 @@ struct PlayerView: View {
                         .frame(width: embedded ? 64 : 86, height: embedded ? 64 : 86).background(.black.opacity(0.45), in: Circle())
                 }.accessibilityIdentifier("playerPlayPause")
                 circleButton("goforward.\(Int(step))", size: embedded ? 22 : 30, dim: embedded ? 46 : 62, id: "centerForward") { c.skip(step); flash(left: false); kick() }
+                if !embedded {
+                    circleButton("forward.end.fill", size: 24, dim: 54, id: "centerNext") { c.next(); kick() }
+                        .disabled(!c.hasNext).opacity(c.hasNext ? 1 : 0.35)
+                }
             }
             if !embedded {
                 HStack {
@@ -379,7 +494,7 @@ struct PlayerView: View {
                 Button { withAnimation(.spring) { minimized = true } } label: { Image(systemName: "chevron.down").frame(width: 32, height: 32) }
                     .accessibilityIdentifier("playerMinimizeTop")
             } else {
-                Button { Orientation.set(landscape: false) } label: { Image(systemName: "chevron.down").frame(width: 32, height: 32) }
+                Button { exitFullscreen() } label: { Image(systemName: "chevron.down").frame(width: 32, height: 32) }
                     .accessibilityIdentifier("exitFullscreen")
                 VStack(alignment: .leading, spacing: 2) {
                     Text(c.title).font(.headline).lineLimit(1)
@@ -430,10 +545,11 @@ struct PlayerView: View {
                     Text(showRemaining ? "-" + Fmt.time(max(0, c.duration - (scrubbing ? scrubValue : c.position))) : Fmt.time(c.duration)).font(.caption.monospacedDigit())
                 }
                 if embedded {
-                    Button { Orientation.set(landscape: true) } label: { Image(systemName: "arrow.up.left.and.arrow.down.right").font(.subheadline.weight(.semibold)) }
+                    Button { enterFullscreen() } label: { Image(systemName: "arrow.up.left.and.arrow.down.right").font(.subheadline.weight(.semibold)).frame(width: 36, height: 36).contentShape(Rectangle()) }
                         .accessibilityIdentifier("fullscreenButton")
                 } else {
-                    Button { Orientation.set(landscape: false) } label: { Image(systemName: "arrow.down.right.and.arrow.up.left").font(.subheadline.weight(.semibold)) }
+                    Button { exitFullscreen() } label: { Image(systemName: "arrow.down.right.and.arrow.up.left").font(.subheadline.weight(.semibold)).frame(width: 36, height: 36).contentShape(Rectangle()) }
+                        .accessibilityIdentifier("exitFullscreenButton")
                 }
             }
         }
@@ -533,7 +649,7 @@ struct PlayerView: View {
     private func scheduleHide() {
         hideWork?.cancel()
         if TestSupport.isUITest { return } // keep controls visible for UI tests
-        let w = DispatchWorkItem { if c.isPlaying && !scrubbing { withAnimation { showControls = false } } }
+        let w = DispatchWorkItem { if !scrubbing && (c.isPlaying || !(Orientation.isLandscape || portraitFullscreen)) { withAnimation { showControls = false } } }
         hideWork = w
         DispatchQueue.main.asyncAfter(deadline: .now() + 3, execute: w)
     }
@@ -586,10 +702,10 @@ struct PlayerView: View {
         if k == .swipe {
             if embedded {
                 if t.y > 50 { withAnimation(.spring) { minimized = true } }       // swipe down: minimize
-                else if t.y < -50 { Orientation.set(landscape: true) }            // swipe up: fullscreen
+                else if t.y < -50 { enterFullscreen() }                           // swipe up: fullscreen
             } else {
                 if t.y < -50 { showQueue = true }                                 // swipe up: up next
-                else if t.y > 50 { Orientation.set(landscape: false) }            // swipe down: exit fullscreen
+                else if t.y > 50 { exitFullscreen() }                             // swipe down: exit fullscreen
             }
         }
         seekPreview = nil
@@ -611,10 +727,17 @@ struct PlayerView: View {
 struct PlayerSettingsSheet: View {
     @ObservedObject var c: PlayerController
     @Binding var showTracks: Bool
+    var onAddToPlaylist: (() -> Void)? = nil
     @Environment(\.dismiss) private var dismiss
     var body: some View {
         NavigationStack {
             List {
+                if let onAddToPlaylist {
+                    Section {
+                        Button { dismiss(); DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) { onAddToPlaylist() } } label: { Label("Add to playlist…", systemImage: "text.badge.plus") }
+                            .accessibilityIdentifier("settingsAddToPlaylist")
+                    }
+                }
                 Section {
                     Picker(selection: Binding(get: { Double(c.rate) }, set: { c.setRate(Float($0)) })) {
                         ForEach([0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0], id: \.self) { r in Text(r == 1 ? "Normal" : String(format: "%gx", r)).tag(r) }
@@ -653,15 +776,16 @@ struct PlayerSettingsSheet: View {
 
 struct UpNextList: View {
     @ObservedObject var c: PlayerController
+    @State private var addRequest: PlaylistAddRequest?
     var body: some View {
         ScrollViewReader { proxy in
             List {
                 ForEach(Array(c.playlist.enumerated()), id: \.offset) { i, u in
                     Button { c.load(index: i) } label: {
-                        HStack(spacing: 12) {
-                            ThumbView(url: u, cornerRadius: 6).frame(width: 128, height: 72)
+                        HStack(alignment: .center, spacing: 12) {
+                            ThumbBox(url: u, cornerRadius: 6).frame(width: 120, height: 68)
                             VStack(alignment: .leading, spacing: 4) {
-                                Text(u.deletingPathExtension().lastPathComponent.removingPercentEncoding ?? u.lastPathComponent)
+                                Text(LibraryStore.shared.displayName(for: u))
                                     .font(.subheadline.weight(i == c.index ? .bold : .regular)).lineLimit(2)
                                     .foregroundColor(i == c.index ? .accentVP : .primary)
                                 if i == c.index { Label("Now playing", systemImage: "speaker.wave.2.fill").font(.caption2).foregroundColor(.accentVP) }
@@ -669,6 +793,15 @@ struct UpNextList: View {
                             }
                             Spacer(minLength: 0)
                         }
+                        .frame(height: 68)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 6, trailing: 16))
+                    .alignmentGuide(.listRowSeparatorLeading) { _ in 0 }
+                    .contextMenu {
+                        Button { c.load(index: i) } label: { Label("Play", systemImage: "play.fill") }
+                        AddToPlaylistButton(urls: [u], request: $addRequest)
                     }
                     .listRowBackground(i == c.index ? Color.accentVP.opacity(0.12) : Color.clear)
                     .id(i)
@@ -677,6 +810,7 @@ struct UpNextList: View {
             }
             .listStyle(.plain)
             .onAppear { proxy.scrollTo(c.index, anchor: .center) }
+            .playlistPicker($addRequest)
         }
     }
 }

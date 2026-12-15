@@ -57,7 +57,12 @@ final class Thumbnails: NSObject {
             let f = self.file(for: url)
             if let d = try? Data(contentsOf: f), let img = UIImage(data: d) { finish(img); return }
             let ext = url.pathExtension.lowercased()
-            if MediaFormats.isAudio(url) { finish(nil); return }
+            if MediaFormats.isAudio(url) {
+                // embedded album art (ID3 / iTunes metadata), else the styled audio tile
+                let img = Self.audioArtwork(url)
+                if let img { try? img.jpegData(compressionQuality: 0.8)?.write(to: f) }
+                finish(img); return
+            }
             if MediaFormats.avNative.contains(ext), let img = self.avThumb(url) {
                 try? img.jpegData(compressionQuality: 0.75)?.write(to: f)
                 finish(img); return
@@ -69,6 +74,16 @@ final class Thumbnails: NSObject {
                 }
             }
         }
+    }
+
+    static func audioArtwork(_ url: URL) -> UIImage? {
+        let asset = AVURLAsset(url: url)
+        let dur = CMTimeGetSeconds(asset.duration)
+        if dur.isFinite && dur > 0 { PlaybackStore.shared.setDuration(dur, for: url) }
+        for item in asset.commonMetadata where item.commonKey == .commonKeyArtwork {
+            if let d = item.dataValue, let img = UIImage(data: d) { return img }
+        }
+        return nil
     }
 
     private func avThumb(_ url: URL) -> UIImage? {
