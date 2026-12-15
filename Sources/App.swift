@@ -53,6 +53,16 @@ enum TestSupport {
             }
         }
         _ = Paths.terabox; _ = Paths.downloads
+        if ProcessInfo.processInfo.arguments.contains("-bgSeed") {
+            // 45 s clips for the background → foreground video test (the 6 s samples end too soon).
+            let bg = Paths.ensure(Paths.documents.appendingPathComponent("BGTest", isDirectory: true))
+            for e in ["mp4", "mkv"] {
+                if let src = Bundle.main.url(forResource: "bgtest", withExtension: e) {
+                    let dst = bg.appendingPathComponent("bgtest.\(e)")
+                    if !fm.fileExists(atPath: dst.path) { try? fm.copyItem(at: src, to: dst) }
+                }
+            }
+        }
         if ProcessInfo.processInfo.arguments.contains("-auditSeed") {
             // Mixed portrait / landscape / audio / UUID-named media for the layout-audit screenshots.
             let audit = Paths.ensure(Paths.documents.appendingPathComponent("Audit Mix", isDirectory: true))

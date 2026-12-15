@@ -261,4 +261,56 @@ final class VPlayerUITests: XCTestCase {
         tab("Settings"); sleep(1); shot("A30_settings")
         app.swipeUp(); sleep(1); shot("A31_settings_scrolled")
     }
+
+    // MARK: Background → foreground keeps the picture (bug: only audio after returning to the app)
+    private func diagValue(_ d: String, _ key: String) -> String {
+        d.split(separator: ";").first(where: { $0.hasPrefix(key + "=") }).map { String($0.dropFirst(key.count + 1)) } ?? ""
+    }
+    private func readDiag() -> String {
+        let e = app.staticTexts["videoDiag"]
+        return e.waitForExistence(timeout: 5) ? e.label : ""
+    }
+
+    private func backgroundRoundTrip(file: String, engine: String) {
+        app.terminate()
+        app.launchArguments = ["-uitest", "-reset", "-bgSeed"]
+        app.launch()
+        tab("Library")
+        let folder = app.buttons["folder_BGTest"]
+        XCTAssertTrue(folder.waitForExistence(timeout: 10), "BGTest folder not shown")
+        folder.tap()
+        let cell = app.buttons["media_\(file)"]
+        XCTAssertTrue(cell.waitForExistence(timeout: 10))
+        cell.tap()
+        XCTAssertTrue(app.buttons["bottomPlayPause"].waitForExistence(timeout: 10), "player did not open")
+        sleep(4)
+        let d0 = readDiag()
+        XCTAssertEqual(diagValue(d0, "engine"), engine, d0)
+        XCTAssertEqual(diagValue(d0, "video"), "ok", "video not rendering before background: \(d0)")
+        shot("bg_\(engine)_1_before")
+
+        XCUIDevice.shared.press(.home)
+        sleep(5)
+        app.activate()
+        XCTAssertTrue(app.buttons["bottomPlayPause"].waitForExistence(timeout: 10), "player gone after returning")
+        sleep(2)
+        var d1 = readDiag()
+        // If playback was paused by the system, press play like the user did.
+        sleep(1)
+        if diagValue(readDiag(), "pos") == diagValue(d1, "pos") {
+            app.buttons["bottomPlayPause"].tap()
+            sleep(1)
+        }
+        d1 = readDiag()
+        sleep(3)
+        let d2 = readDiag()
+        shot("bg_\(engine)_2_after")
+        XCTAssertEqual(diagValue(d2, "video"), "ok", "picture not back after foreground: \(d2)")
+        XCTAssertGreaterThan(Int(diagValue(d2, "pos")) ?? 0, Int(diagValue(d1, "pos")) ?? 0, "playback not advancing: \(d1) -> \(d2)")
+        XCTAssertGreaterThan(Int(diagValue(d2, "frames")) ?? 0, Int(diagValue(d1, "frames")) ?? 0, "no new video frames after foreground: \(d1) -> \(d2)")
+        app.buttons["playerCloseBottom"].tap()
+    }
+
+    func testBackgroundForegroundVideoAVPlayer() { backgroundRoundTrip(file: "bgtest.mp4", engine: "av") }
+    func testBackgroundForegroundVideoVLC() { backgroundRoundTrip(file: "bgtest.mkv", engine: "vlc") }
 }

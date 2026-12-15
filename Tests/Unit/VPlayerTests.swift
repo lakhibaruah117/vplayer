@@ -1,4 +1,7 @@
 import XCTest
+import UIKit
+import AVFoundation
+import MobileVLCKit
 @testable import VPlayer
 
 final class SubtitleTests: XCTestCase {
@@ -523,5 +526,60 @@ final class BatchFixTests: XCTestCase {
 
     func testOrientationLockDefaultsToPortraitAndLandscape() {
         XCTAssertEqual(Orientation.lock, .allButUpsideDown)
+    }
+
+    // MARK: Background → foreground re-binds the picture (AVPlayer layer / VLC video track)
+    private func waitUntil(_ timeout: TimeInterval, _ cond: () -> Bool) {
+        let end = Date().addingTimeInterval(timeout)
+        while !cond() && Date() < end { RunLoop.current.run(until: Date().addingTimeInterval(0.05)) }
+    }
+    private func hostWindow(_ v: UIView) -> UIWindow {
+        let scene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
+        let w = scene.map { UIWindow(windowScene: $0) } ?? UIWindow(frame: UIScreen.main.bounds)
+        w.frame = CGRect(x: 0, y: 0, width: 390, height: 844)
+        let root = UIViewController(); w.rootViewController = root
+        v.frame = CGRect(x: 0, y: 0, width: 390, height: 220)
+        root.view.addSubview(v)
+        w.isHidden = false
+        return w
+    }
+
+    func testBackgroundForegroundRebindsAVPlayerLayer() throws {
+        guard let url = Bundle.main.url(forResource: "bgtest", withExtension: "mp4") else { throw XCTSkip("no bgtest.mp4") }
+        AppSettings.shared.backgroundAudio = true
+        let c = PlayerController(request: PlaybackRequest(urls: [url], index: 0, forceEngine: .av))
+        let w = hostWindow(c.container)
+        c.start()
+        waitUntil(10) { c.av?.currentItem?.status == .readyToPlay }
+        XCTAssertTrue(c.container.avLayer.player === c.av)
+        NotificationCenter.default.post(name: UIApplication.didEnterBackgroundNotification, object: nil)
+        waitUntil(1) { c.container.avLayer.player == nil }
+        XCTAssertNil(c.container.avLayer.player, "layer should be detached for background audio")
+        NotificationCenter.default.post(name: UIApplication.willEnterForegroundNotification, object: nil)
+        waitUntil(3) { c.container.avLayer.player === c.av }
+        XCTAssertTrue(c.container.avLayer.player === c.av, "AVPlayer not re-attached to its layer on foreground")
+        // play() after returning must also leave the picture attached
+        c.pause(); c.play()
+        XCTAssertTrue(c.container.avLayer.player === c.av)
+        c.close(); w.isHidden = true
+    }
+
+    func testBackgroundForegroundRestoresVLCVideoTrack() throws {
+        guard let url = Bundle.main.url(forResource: "bgtest", withExtension: "mkv") else { throw XCTSkip("no bgtest.mkv") }
+        AppSettings.shared.backgroundAudio = true
+        let c = PlayerController(request: PlaybackRequest(urls: [url], index: 0, forceEngine: .vlc))
+        let w = hostWindow(c.container)
+        c.start()
+        waitUntil(15) { (c.vlc?.numberOfVideoTracks ?? 0) > 0 && (c.vlc?.currentVideoTrackIndex ?? -1) != -1 }
+        guard let v = c.vlc, v.currentVideoTrackIndex != -1 else { c.close(); throw XCTSkip("VLC did not open a video track in this simulator") }
+        let before = v.currentVideoTrackIndex   // MKV video is often track id 0 (the old code never restored id 0)
+        NotificationCenter.default.post(name: UIApplication.didEnterBackgroundNotification, object: nil)
+        waitUntil(3) { v.currentVideoTrackIndex == -1 }
+        XCTAssertEqual(v.currentVideoTrackIndex, -1, "video track should be off in background")
+        NotificationCenter.default.post(name: UIApplication.willEnterForegroundNotification, object: nil)
+        waitUntil(5) { v.currentVideoTrackIndex == before }
+        XCTAssertEqual(v.currentVideoTrackIndex, before, "VLC video track not restored on foreground")
+        XCTAssertTrue((v.drawable as? UIView) === c.container.vlcView, "VLC drawable not the video view")
+        c.close(); w.isHidden = true
     }
 }

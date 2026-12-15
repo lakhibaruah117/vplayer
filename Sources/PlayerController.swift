@@ -130,7 +130,17 @@ final class PlayerController: NSObject, ObservableObject {
     private var sleepTimer: Timer?
     private var aspectPtr: UnsafeMutablePointer<CChar>?
     private var cropPtr: UnsafeMutablePointer<CChar>?
-    private var savedVideoTrack: Int32 = 0
+    // Background video handling (see "Background / foreground" below)
+    /// VLC video track switched off while the app is in the background (nil = untouched). Track ids can be 0.
+    private var vlcHiddenTrack: Int32?
+    private var avDetachedForBackground = false
+    private var inBackground = false
+    private var pipStarting = false
+    private var restoreToken = UUID()
+    /// UI-test diagnostics ("videoDiag"): engine, whether video is really rendering, frames shown.
+    @Published var videoDiag = ""
+    private var diagTimer: Timer?
+    private var avFramesSeen = 0
     private var shuffleOrder: [Int] = []
     private var closed = false
     private var photoRequest: PHImageRequestID?
@@ -163,10 +173,16 @@ final class PlayerController: NSObject, ObservableObject {
         let nc = NotificationCenter.default
         nc.addObserver(self, selector: #selector(didEnterBackground), name: UIApplication.didEnterBackgroundNotification, object: nil)
         nc.addObserver(self, selector: #selector(willEnterForeground), name: UIApplication.willEnterForegroundNotification, object: nil)
+        nc.addObserver(self, selector: #selector(willEnterForeground), name: UIScene.willEnterForegroundNotification, object: nil)
+        nc.addObserver(self, selector: #selector(didBecomeActive), name: UIApplication.didBecomeActiveNotification, object: nil)
+        nc.addObserver(self, selector: #selector(didBecomeActive), name: UIScene.didActivateNotification, object: nil)
+        if TestSupport.isUITest {
+            diagTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in self?.updateDiag() }
+        }
         nc.addObserver(self, selector: #selector(audioInterrupted(_:)), name: AVAudioSession.interruptionNotification, object: nil)
     }
 
-    deinit { NotificationCenter.default.removeObserver(self) }
+    deinit { NotificationCenter.default.removeObserver(self); diagTimer?.invalidate() }
 
     // MARK: Loading
     func start() { load(index: index) }
@@ -286,7 +302,8 @@ final class PlayerController: NSObject, ObservableObject {
         // Local files: start/resume instantly instead of waiting to buffer.
         p.automaticallyWaitsToMinimizeStalling = !((asset as? AVURLAsset)?.url.isFileURL ?? true)
         av = p
-        container.avLayer.player = p
+        // Next/previous from the lock screen while in background: keep it audio-only until the app returns.
+        if inBackground && settings.backgroundAudio { avDetachedForBackground = true } else { container.avLayer.player = p }
         avTimeObs = p.addPeriodicTimeObserver(forInterval: CMTime(seconds: 0.25, preferredTimescale: 600), queue: .main) { [weak self] t in
             self?.avTick(CMTimeGetSeconds(t))
         }
@@ -380,8 +397,9 @@ final class PlayerController: NSObject, ObservableObject {
         if let item = av?.currentItem { NotificationCenter.default.removeObserver(self, name: .AVPlayerItemDidPlayToEndTime, object: item) }
         av?.pause(); av = nil
         container.avLayer.player = nil
-        pip?.delegate = nil; pip = nil; pipPossible = false
+        pip?.delegate = nil; pip = nil; pipPossible = false; pipActive = false; pipStarting = false
         avOutput = nil
+        vlcHiddenTrack = nil; avDetachedForBackground = false; avFramesSeen = 0
     }
 
     func close() {
@@ -390,6 +408,7 @@ final class PlayerController: NSObject, ObservableObject {
         loadToken = UUID()
         saveProgress()
         sleepTimer?.invalidate()
+        diagTimer?.invalidate(); diagTimer = nil
         teardownEngines()
         if let p = aspectPtr { free(p); aspectPtr = nil }
         if let p = cropPtr { free(p); cropPtr = nil }
@@ -410,6 +429,10 @@ final class PlayerController: NSObject, ObservableObject {
     func play() {
         intentPlaying = true; intentUntil = Date().addingTimeInterval(0.8)
         isPlaying = true
+        // Never resume into an audio-only state: rebind the picture first if it was parked for background.
+        if !inBackground && (avDetachedForBackground || vlcHiddenTrack != nil || (engine == .av && av != nil && container.avLayer.player == nil && !pipActive)) {
+            restoreVideoAfterBackground(force: true)
+        }
         if engine == .av { av?.playImmediately(atRate: rate) }
         else if let v = vlc { v.play(); if v.rate != rate { v.rate = rate } }
         updateNowPlaying()
@@ -628,18 +651,136 @@ final class PlayerController: NSObject, ObservableObject {
         p.isPictureInPictureActive ? p.stopPictureInPicture() : p.startPictureInPicture()
     }
 
-    // MARK: Background
+    // MARK: Background / foreground
+    // Going to the home screen with "Keep playing audio in background" on:
+    //  - AVPlayer: the player is detached from its layer (Apple's way to keep audio going), unless PiP is
+    //    starting/active. It is re-bound on return and the frame is refreshed so the picture is never frozen.
+    //  - VLC: the video track is switched off (no rendering in background) and switched back on with the
+    //    drawable re-assigned on return, which builds a fresh video output. A watchdog checks that VLC really
+    //    has a video output again and, as a last resort, reloads the file at the same time.
     @objc private func didEnterBackground() {
-        guard !closed else { return }
-        if !settings.backgroundAudio { if !pipActive { pause() }; return }
-        if engine == .av, !pipActive { container.avLayer.player = nil }
-        if engine == .vlc, let v = vlc { savedVideoTrack = v.currentVideoTrackIndex; v.currentVideoTrackIndex = -1 }
+        if Thread.isMainThread { enterBackground() } else { DispatchQueue.main.async { [weak self] in self?.enterBackground() } }
+    }
+    private func enterBackground() {
+        guard !closed, !inBackground else { return }
+        inBackground = true
+        restoreToken = UUID()
+        saveProgress()
+        let pipOn = pipActive || pipStarting || (pip?.isPictureInPictureActive ?? false)
+        if !settings.backgroundAudio { if !pipOn { pause() }; return }
+        if engine == .av, !pipOn, av != nil { container.avLayer.player = nil; avDetachedForBackground = true }
+        if engine == .vlc, let v = vlc, vlcHiddenTrack == nil {
+            let cur = v.currentVideoTrackIndex
+            if cur != -1 { vlcHiddenTrack = cur; v.currentVideoTrackIndex = -1 }
+        }
     }
     @objc private func willEnterForeground() {
-        guard !closed else { return }
-        if engine == .av { container.avLayer.player = av }
-        if engine == .vlc, let v = vlc, savedVideoTrack != 0 { v.currentVideoTrackIndex = savedVideoTrack; savedVideoTrack = 0 }
+        DispatchQueue.main.async { [weak self] in self?.restoreVideoAfterBackground() }
     }
+    @objc private func didBecomeActive() {
+        DispatchQueue.main.async { [weak self] in
+            guard let self, !self.closed else { return }
+            self.restoreVideoAfterBackground()
+            // Back in the app: bring a floating PiP video back inline (like YouTube), otherwise the inline area stays black.
+            if self.engine == .av, let p = self.pip, p.isPictureInPictureActive, UIApplication.shared.applicationState == .active {
+                p.stopPictureInPicture()
+            }
+        }
+    }
+
+    /// Idempotent; safe to call from every foreground/active notification and from play().
+    func restoreVideoAfterBackground(force: Bool = false) {
+        guard !closed else { return }
+        let wasBackground = inBackground
+        inBackground = false
+        guard wasBackground || force || avDetachedForBackground || vlcHiddenTrack != nil else { return }
+        let token = UUID(); restoreToken = token
+        if engine == .av { restoreAVVideo(token: token) } else { restoreVLCVideo(token: token) }
+    }
+
+    private func restoreAVVideo(token: UUID) {
+        guard let p = av else { avDetachedForBackground = false; return }
+        container.usingAV = true
+        if container.avLayer.superlayer !== container.layer { container.layer.addSublayer(container.avLayer) }
+        if let item = p.currentItem {
+            for t in item.tracks where t.assetTrack?.mediaType == .video && !t.isEnabled { t.isEnabled = true }
+        }
+        if container.avLayer.player !== p && !pipActive { container.avLayer.player = p }
+        avDetachedForBackground = false
+        container.setNeedsLayout(); container.layoutIfNeeded()
+        // Make sure a fresh frame reaches the layer: paused -> show the current frame now; playing -> if the
+        // layer has not shown a frame shortly after re-binding (frozen/black), re-seek in place.
+        let isLocal = ((p.currentItem?.asset as? AVURLAsset)?.url.isFileURL ?? true)
+        if p.timeControlStatus == .paused { refreshAVFrame(p) }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+            guard let self, self.restoreToken == token, self.av === p, !self.inBackground, !self.pipActive else { return }
+            if self.container.avLayer.player !== p { self.container.avLayer.player = p }
+            if !self.container.avLayer.isReadyForDisplay || (isLocal && p.timeControlStatus == .playing) { self.refreshAVFrame(p) }
+        }
+    }
+    private func refreshAVFrame(_ p: AVPlayer) {
+        guard let item = p.currentItem, item.status == .readyToPlay else { return }
+        p.seek(to: item.currentTime(), toleranceBefore: .zero, toleranceAfter: .zero)
+    }
+
+    private func restoreVLCVideo(token: UUID) {
+        guard let v = vlc else { vlcHiddenTrack = nil; return }
+        container.usingAV = false
+        container.setNeedsLayout(); container.layoutIfNeeded()
+        if (v.drawable as? UIView) !== container.vlcView { v.drawable = container.vlcView }
+        let tracks = ((v.videoTrackIndexes as? [NSNumber]) ?? []).map { $0.int32Value }.filter { $0 != -1 }
+        let wanted: Int32? = vlcHiddenTrack ?? (v.currentVideoTrackIndex == -1 ? tracks.first : nil)
+        vlcHiddenTrack = nil
+        if let t = wanted { v.currentVideoTrackIndex = t }
+        if v.state == .paused { nudgeVLCFrame(v) }
+        // Watchdog: the video output must come back. Re-toggle the track once, then reload at the same time.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
+            guard let self, self.restoreToken == token, self.vlc === v, !self.inBackground else { return }
+            guard !tracks.isEmpty, !v.hasVideoOut, v.state == .playing || v.state == .paused || v.state == .buffering else { return }
+            let t = wanted ?? tracks[0]
+            if (v.drawable as? UIView) !== self.container.vlcView { v.drawable = self.container.vlcView }
+            v.currentVideoTrackIndex = -1
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
+                guard self.restoreToken == token, self.vlc === v else { return }
+                v.currentVideoTrackIndex = t
+                if v.state == .paused { self.nudgeVLCFrame(v) }
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+                guard self.restoreToken == token, self.vlc === v, !self.inBackground, !v.hasVideoOut else { return }
+                let wasPlaying = self.isPlaying
+                self.load(index: self.index, engineOverride: .vlc, keepPosition: true)
+                if !wasPlaying { DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { self.pause() } }
+            }
+        }
+    }
+    private func nudgeVLCFrame(_ v: VLCMediaPlayer) {
+        guard v.isSeekable else { return }
+        let t = v.time
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
+            guard let self, self.vlc === v, v.state == .paused else { return }
+            v.time = t
+        }
+    }
+
+    private func updateDiag() {
+        guard !closed else { return }
+        let state = UIApplication.shared.applicationState == .active ? "active" : (UIApplication.shared.applicationState == .background ? "bg" : "inactive")
+        if engine == .av {
+            if let out = avOutput, let item = av?.currentItem {
+                let t = item.currentTime()
+                if out.hasNewPixelBuffer(forItemTime: t), out.copyPixelBuffer(forItemTime: t, itemTimeForDisplay: nil) != nil { avFramesSeen += 1 }
+            }
+            let attached = av != nil && container.avLayer.player === av
+            let ok = attached && container.avLayer.isReadyForDisplay && !container.avLayer.isHidden
+            videoDiag = "engine=av;app=\(state);video=\(ok ? "ok" : "off");frames=\(avFramesSeen);pos=\(Int(position * 10))"
+        } else if let v = vlc {
+            let drawableOK = (v.drawable as? UIView) === container.vlcView
+            let ok = v.hasVideoOut && drawableOK && v.currentVideoTrackIndex != -1
+            let frames = Int(v.media?.statistics.displayedPictures ?? 0)
+            videoDiag = "engine=vlc;app=\(state);video=\(ok ? "ok" : "off");frames=\(frames);pos=\(Int(position * 10))"
+        } else { videoDiag = "engine=none" }
+    }
+
     @objc private func audioInterrupted(_ n: Notification) {
         guard let raw = n.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt, let type = AVAudioSession.InterruptionType(rawValue: raw) else { return }
         if type == .began { DispatchQueue.main.async { self.pause() } }
@@ -738,7 +879,21 @@ extension PlayerController: VLCMediaPlayerDelegate {
 
 // MARK: PiP delegate
 extension PlayerController: AVPictureInPictureControllerDelegate {
-    func pictureInPictureControllerDidStartPictureInPicture(_ c: AVPictureInPictureController) { pipActive = true }
-    func pictureInPictureControllerDidStopPictureInPicture(_ c: AVPictureInPictureController) { pipActive = false }
+    func pictureInPictureControllerWillStartPictureInPicture(_ c: AVPictureInPictureController) { pipStarting = true }
+    func pictureInPictureControllerDidStartPictureInPicture(_ c: AVPictureInPictureController) { pipStarting = false; pipActive = true }
+    func pictureInPictureController(_ c: AVPictureInPictureController, failedToStartPictureInPictureWithError error: Error) {
+        pipStarting = false; pipActive = false
+        // Auto-PiP failed while leaving the app: fall back to background audio (detach) as usual.
+        if inBackground, settings.backgroundAudio, engine == .av, av != nil { container.avLayer.player = nil; avDetachedForBackground = true }
+    }
+    func pictureInPictureControllerDidStopPictureInPicture(_ c: AVPictureInPictureController) {
+        pipStarting = false; pipActive = false
+        if inBackground {
+            // PiP closed while the app is away: keep audio going like a normal background play.
+            if settings.backgroundAudio, engine == .av, av != nil { container.avLayer.player = nil; avDetachedForBackground = true }
+        } else {
+            restoreVideoAfterBackground(force: true)
+        }
+    }
     func pictureInPictureController(_ c: AVPictureInPictureController, restoreUserInterfaceForPictureInPictureStopWithCompletionHandler completionHandler: @escaping (Bool) -> Void) { completionHandler(true) }
 }

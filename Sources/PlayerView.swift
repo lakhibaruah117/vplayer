@@ -407,6 +407,12 @@ struct PlayerView: View {
         ZStack {
             Color.black
             VideoSurface(controller: c).accessibilityIdentifier("playerSurface")
+            if TestSupport.isUITest {
+                // Test-only readout: is the picture really rendering (used by the background/foreground UI test).
+                Text(c.videoDiag).font(.system(size: 7)).foregroundColor(.white.opacity(0.5))
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                    .allowsHitTesting(false).accessibilityIdentifier("videoDiag")
+            }
             if let t = c.externalCueText {
                 VStack { Spacer()
                     Text(t)
