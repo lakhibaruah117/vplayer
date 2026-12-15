@@ -217,11 +217,10 @@ struct PlayerView: View {
         let w = geo.size.width
         return VStack(spacing: 0) {
             ZStack {
-                ambientGlow.frame(width: w, height: w * 9 / 16 + 80).offset(y: 30)
                 videoBox(embedded: true).frame(width: w, height: w * 9 / 16)
             }
             .frame(width: w, height: w * 9 / 16)
-            .zIndex(1)
+            .clipped()
             VStack(spacing: 10) {
                 HStack(alignment: .top) {
                     VStack(alignment: .leading, spacing: 3) {
@@ -245,7 +244,12 @@ struct PlayerView: View {
             }.padding(.horizontal, 16).padding(.vertical, 8)
             UpNextList(c: c)
         }
-        .background(Color.bgVP.ignoresSafeArea())
+        .background(alignment: .top) {
+            ZStack(alignment: .top) {
+                Color.bgVP
+                ambientGlow.frame(height: w * 9 / 16 + 160).clipped().allowsHitTesting(false)
+            }.ignoresSafeArea()
+        }
     }
 
     @ViewBuilder private var ambientGlow: some View {
