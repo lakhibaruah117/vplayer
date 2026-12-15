@@ -5,8 +5,13 @@ jobs:
     runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v4
-      - run: brew install xcodegen
-      - run: xcodegen generate
+      - name: XcodeGen
+        run: |
+          curl -sSL https://github.com/yonaskolb/XcodeGen/releases/latest/download/xcodegen.zip -o xg.zip
+          unzip -q xg.zip -d xg
+          XG=$(find xg -type f -name xcodegen -perm -u+x | head -1)
+          "$XG" --version
+          "$XG" generate
       - run: pod install --repo-update
       - name: Build (device, unsigned)
         run: |
@@ -28,8 +33,13 @@ jobs:
     runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v4
-      - run: brew install xcodegen
-      - run: xcodegen generate
+      - name: XcodeGen
+        run: |
+          curl -sSL https://github.com/yonaskolb/XcodeGen/releases/latest/download/xcodegen.zip -o xg.zip
+          unzip -q xg.zip -d xg
+          XG=$(find xg -type f -name xcodegen -perm -u+x | head -1)
+          "$XG" --version
+          "$XG" generate
       - run: pod install --repo-update
       - name: Pick simulator
         id: sim
