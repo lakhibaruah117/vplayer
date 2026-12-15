@@ -1010,6 +1010,9 @@ extension PlayerController: VLCMediaPlayerDelegate {
             guard let self, self.vlc === v else { return }
             self.position = t
             if self.isBuffering { self.isBuffering = false }
+            // Time is moving: VLC is playing even if its .playing state event was missed (keeps the play icon
+            // and the PiP window's play/pause in sync).
+            if v.isPlaying && !self.isPlaying { self.engineReports(playing: true) }
             if self.duration <= 0, let len = v.media?.length.intValue, len > 0 { self.duration = Double(len) / 1000 }
             if self.container.videoSize == .zero { let s = v.videoSize; if s.width > 0 { self.container.videoSize = s } }
             self.tickCommon()

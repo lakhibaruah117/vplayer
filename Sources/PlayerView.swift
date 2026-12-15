@@ -258,7 +258,9 @@ struct PlayerView: View {
         _c = StateObject(wrappedValue: PlayerController(request: request))
         // UI tests keep the controls up (they tap them) unless a test checks the auto-hide itself.
         let autoHide = !TestSupport.isUITest || ProcessInfo.processInfo.arguments.contains("-autohide")
-        _overlay = StateObject(wrappedValue: OverlayAutoHide(visible: true, delay: 3, autoHideEnabled: autoHide))
+        // (UI tests on slow CI simulators use a longer delay so they can tap a control before it fades.)
+        let delay: TimeInterval = ProcessInfo.processInfo.arguments.contains("-autohideSlow") ? 8 : 3
+        _overlay = StateObject(wrappedValue: OverlayAutoHide(visible: true, delay: delay, autoHideEnabled: autoHide))
         _minimized = minimized
         self.onClose = onClose
     }

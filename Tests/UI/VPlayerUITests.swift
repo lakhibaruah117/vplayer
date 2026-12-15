@@ -322,7 +322,9 @@ final class VPlayerUITests: XCTestCase {
 
     func testControlsAutoHideAndSingleControlSetInFullscreen() {
         app.terminate()
-        app.launchArguments = ["-uitest", "-reset", "-bgSeed", "-autohide"]
+        // -autohideSlow: 8 s instead of 3 s so the slow CI simulator can tap a control before it fades
+        // (the 3 s timing itself is covered by the OverlayAutoHide unit tests).
+        app.launchArguments = ["-uitest", "-reset", "-bgSeed", "-autohide", "-autohideSlow"]
         app.launch()
         tab("Library")
         let folder = app.buttons["folder_BGTest"]
@@ -331,36 +333,35 @@ final class VPlayerUITests: XCTestCase {
         let cell = app.buttons["media_bgtest.mp4"]
         XCTAssertTrue(cell.waitForExistence(timeout: 10))
         cell.tap()
-        XCTAssertTrue(app.buttons["bottomPlayPause"].waitForExistence(timeout: 10), "player did not open")
+        let bottomPlay = app.buttons["bottomPlayPause"]
+        XCTAssertTrue(bottomPlay.waitForExistence(timeout: 10), "player did not open")
         let overlayPlay = app.buttons["playerPlayPause"]
         // Portrait: controls fade on their own while playing
-        XCTAssertTrue(waitGone(overlayPlay, 8), "portrait controls did not auto-hide while playing")
+        XCTAssertTrue(waitGone(overlayPlay, 15), "portrait controls did not auto-hide while playing")
         tapBareVideo(fullscreen: false)
-        XCTAssertTrue(overlayPlay.waitForExistence(timeout: 3), "tap did not bring the controls back")
-        overlayPlay.tap() // pause
-        XCTAssertTrue(waitGone(overlayPlay, 8), "controls must also hide while paused")
-        tapBareVideo(fullscreen: false)
-        XCTAssertTrue(overlayPlay.waitForExistence(timeout: 3))
-        overlayPlay.tap() // play again
+        XCTAssertTrue(overlayPlay.waitForExistence(timeout: 4), "tap did not bring the controls back")
+        bottomPlay.tap() // pause (panel below the video)
+        XCTAssertTrue(waitGone(overlayPlay, 15), "controls must also hide while paused")
+        bottomPlay.tap() // play again
         // Fullscreen
+        tapBareVideo(fullscreen: false)
         let fs = app.buttons["fullscreenButton"]
-        if !fs.exists { tapBareVideo(fullscreen: false) }
-        XCTAssertTrue(fs.waitForExistence(timeout: 3))
+        XCTAssertTrue(fs.waitForExistence(timeout: 4))
         fs.tap()
         sleep(2)
         if !overlayPlay.exists { tapBareVideo(fullscreen: true) }
-        XCTAssertTrue(overlayPlay.waitForExistence(timeout: 3), "no controls in fullscreen")
-        XCTAssertFalse(app.buttons["bottomPlayPause"].exists, "duplicate bottom control row in fullscreen")
+        XCTAssertTrue(overlayPlay.waitForExistence(timeout: 4), "no controls in fullscreen")
+        XCTAssertFalse(bottomPlay.exists, "duplicate bottom control row in fullscreen")
         XCTAssertEqual(app.buttons.matching(identifier: "playerPlayPause").count, 1, "more than one play button")
         XCTAssertTrue(app.buttons["centerPrev"].exists && app.buttons["centerNext"].exists, "prev/next missing")
         XCTAssertTrue(app.buttons["pipButton"].exists, "PiP button missing from the top bar")
         shot("20_fullscreen_controls")
-        XCTAssertTrue(waitGone(overlayPlay, 8), "fullscreen controls did not auto-hide")
+        XCTAssertTrue(waitGone(overlayPlay, 15), "fullscreen controls did not auto-hide")
         shot("21_fullscreen_controls_hidden")
         tapBareVideo(fullscreen: true)
-        XCTAssertTrue(overlayPlay.waitForExistence(timeout: 3), "tap did not show fullscreen controls")
+        XCTAssertTrue(overlayPlay.waitForExistence(timeout: 4), "tap did not show fullscreen controls")
         overlayPlay.tap() // pause in fullscreen
-        XCTAssertTrue(waitGone(overlayPlay, 8), "fullscreen controls must hide while paused")
+        XCTAssertTrue(waitGone(overlayPlay, 15), "fullscreen controls must hide while paused")
         XCUIDevice.shared.orientation = .portrait
     }
 
