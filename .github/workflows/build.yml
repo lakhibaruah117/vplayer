@@ -29,6 +29,75 @@ jobs:
         with:
           name: VPlayer-ipa
           path: VPlayer.ipa
+  unit:
+    runs-on: macos-15-intel
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - name: XcodeGen
+        run: |
+          curl -sSL https://github.com/yonaskolb/XcodeGen/releases/latest/download/xcodegen.zip -o xg.zip
+          unzip -q xg.zip -d xg
+          XG=$(find xg -type f -name xcodegen -perm -u+x | head -1)
+          "$XG" --version
+          "$XG" generate
+      - run: pod install --repo-update
+      - name: Pick simulator
+        id: sim
+        run: |
+          xcodebuild -version
+          UDID=$(xcrun simctl list devices available -j | python3 -c "
+          import json,sys
+          d=json.load(sys.stdin)['devices']
+          best=None
+          for rt,devs in d.items():
+              if 'iOS' not in rt: continue
+              for x in devs:
+                  if x['name'].startswith('iPhone 16') and 'Plus' not in x['name'] and 'e' != x['name'][-1]:
+                      if best is None or rt>best[0]: best=(rt,x['udid'],x['name'])
+          if not best:
+              for rt,devs in d.items():
+                  for x in devs:
+                      if 'iOS' in rt and x['name'].startswith('iPhone'): best=(rt,x['udid'],x['name'])
+          print(best[1]); print(best, file=sys.stderr)
+          ")
+          echo "udid=$UDID" >> $GITHUB_OUTPUT
+          xcrun simctl boot "$UDID" || true
+      - name: Build for testing
+        run: |
+          set -o pipefail
+          xcodebuild build-for-testing -workspace VPlayer.xcworkspace -scheme VPlayer -configuration Debug -destination "id=${{ steps.sim.outputs.udid }}" -derivedDataPath simbuild CODE_SIGN_IDENTITY=- CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=YES > build-test.log 2>&1 || (grep -E "error:" build-test.log | sort -u | head -80; tail -40 build-test.log; exit 1)
+          xcrun simctl bootstatus "${{ steps.sim.outputs.udid }}" -b
+          sleep 20
+      - name: Unit tests
+        run: |
+          set +e
+          RC=0
+          xcodebuild test-without-building -workspace VPlayer.xcworkspace -scheme VPlayer -destination "id=${{ steps.sim.outputs.udid }}" -derivedDataPath simbuild -only-testing:VPlayerTests -resultBundlePath UnitResults.xcresult > unit.log 2>&1 || RC=$?
+          grep -E "Test Case .* (passed|failed)|Executed|error:" unit.log || true
+          exit $RC
+      - name: Summaries & attachments
+        if: always()
+        run: |
+          cat unit.log ui.log 2>/dev/null | grep -E "Test Case .* (passed|failed)|Executed|error:|encountered an error" > test-summary.txt || true
+          for R in UnitResults UIResults; do
+            xcrun xcresulttool get test-results summary --path $R.xcresult > $R-summary.json 2>/dev/null || true
+            xcrun xcresulttool get test-results tests --path $R.xcresult > $R-tests.json 2>/dev/null || true
+          done
+          mkdir -p screens/attachments
+          xcrun xcresulttool export attachments --path UIResults.xcresult --output-path screens/attachments > /dev/null 2>&1 || true
+          ls -la screens screens/attachments | head -80
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: unit-results
+          path: |
+            screens
+            unit.log
+            ui.log
+            test-summary.txt
+            *-summary.json
+            *-tests.json
   test:
     runs-on: macos-15-intel
     timeout-minutes: 100
@@ -69,12 +138,6 @@ jobs:
           xcodebuild build-for-testing -workspace VPlayer.xcworkspace -scheme VPlayer -configuration Debug -destination "id=${{ steps.sim.outputs.udid }}" -derivedDataPath simbuild CODE_SIGN_IDENTITY=- CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=YES > build-test.log 2>&1 || (grep -E "error:" build-test.log | sort -u | head -80; tail -40 build-test.log; exit 1)
           xcrun simctl bootstatus "${{ steps.sim.outputs.udid }}" -b
           sleep 20
-      - name: Unit tests
-        run: |
-          RC=0
-          xcodebuild test-without-building -workspace VPlayer.xcworkspace -scheme VPlayer -destination "id=${{ steps.sim.outputs.udid }}" -derivedDataPath simbuild -only-testing:VPlayerTests -resultBundlePath UnitResults.xcresult > unit.log 2>&1 || RC=$?
-          grep -E "Test Case .* (passed|failed)|Executed|error:" unit.log || true
-          exit $RC
       - name: UI tests
         if: always()
         timeout-minutes: 50
