@@ -9,7 +9,7 @@ struct ThumbView: View {
         ZStack {
             LinearGradient(colors: [Color(white: 0.18), Color(white: 0.1)], startPoint: .topLeading, endPoint: .bottomTrailing)
             if let image { Image(uiImage: image).resizable().scaledToFill() }
-            else { Image(systemName: MediaFormats.isAudio(url) ? "music.note" : (url.isFileURL ? "film" : "globe")).font(.title2).foregroundColor(.white.opacity(0.35)) }
+            else { Image(systemName: MediaFormats.isAudio(url) ? "music.note" : (url.isPhotoAsset ? "photo" : (url.isFileURL ? "film" : "globe"))).font(.title2).foregroundColor(.white.opacity(0.35)) }
         }
         .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
         .clipped()
@@ -24,14 +24,20 @@ struct ThumbView: View {
 
 struct MediaBadges: View {
     let url: URL
+    var duration: Double? = nil
     var body: some View {
         VStack {
             Spacer()
             HStack {
-                Text(url.pathExtension.uppercased()).font(.system(size: 9, weight: .heavy)).padding(.horizontal, 5).padding(.vertical, 2)
+                HStack(spacing: 3) {
+                    if url.isPhotoAsset { Image(systemName: "photo.fill").font(.system(size: 8, weight: .bold)) }
+                    else if MediaSource.classify(url) == .linked { Image(systemName: "link").font(.system(size: 8, weight: .bold)) }
+                    Text(url.pathExtension.uppercased()).font(.system(size: 9, weight: .heavy))
+                }
+                .padding(.horizontal, 5).padding(.vertical, 2)
                     .background(.black.opacity(0.6), in: RoundedRectangle(cornerRadius: 4))
                 Spacer()
-                if let d = PlaybackStore.shared.duration(url) {
+                if let d = duration ?? PlaybackStore.shared.duration(url) {
                     Text(Fmt.time(d)).font(.system(size: 10, weight: .semibold).monospacedDigit()).padding(.horizontal, 5).padding(.vertical, 2)
                         .background(.black.opacity(0.7), in: RoundedRectangle(cornerRadius: 4))
                 }
@@ -61,10 +67,17 @@ struct MediaActions: View {
         if let playAll { Button { playAll() } label: { Label("Play", systemImage: "play.fill") } }
         AddToPlaylistMenu(urls: [item.url])
         if item.url.isFileURL {
-            Button { renaming = item } label: { Label("Rename", systemImage: "pencil") }
+            let isLinkedFile = library.linkedFileEntries.contains { library.url(for: $0)?.standardizedFileURL == item.url.standardizedFileURL }
+            if !isLinkedFile { Button { renaming = item } label: { Label("Rename", systemImage: "pencil") } }
             if item.url.path.hasPrefix(Paths.documents.path) { Button { moving = [item.url] } label: { Label("Move to folder", systemImage: "folder") } }
             ShareLink(item: item.url) { Label("Share", systemImage: "square.and.arrow.up") }
-            Button(role: .destructive) { library.delete([item.url]) } label: { Label("Delete", systemImage: "trash") }
+            if isLinkedFile {
+                Button(role: .destructive) { library.delete([item.url]) } label: { Label("Remove from VPlayer (keeps the file)", systemImage: "minus.circle") }
+            } else {
+                Button(role: .destructive) { library.delete([item.url]) } label: { Label(item.source == .linked ? "Delete file from Files" : "Delete", systemImage: "trash") }
+            }
+        } else if item.url.isPhotoAsset {
+            Text("In your Photos library — no copy stored")
         }
     }
 }
@@ -139,21 +152,30 @@ struct MediaCollection: View {
         .accessibilityIdentifier("media_\(item.fileName)")
     }
 
+    private func subtitle(_ item: MediaItem) -> String {
+        let size = item.size > 0 ? Fmt.bytes(item.size) : nil
+        switch item.source {
+        case .photos: return ["Photos", size].compactMap { $0 }.joined(separator: " · ")
+        case .linked: return ["Files", size].compactMap { $0 }.joined(separator: " · ")
+        default: return size ?? ""
+        }
+    }
+
     private func gridCell(_ item: MediaItem) -> some View {
         VStack(alignment: .leading, spacing: 6) {
-            ZStack { ThumbView(url: item.url); MediaBadges(url: item.url).clipShape(RoundedRectangle(cornerRadius: 10)) }
+            ZStack { ThumbView(url: item.url); MediaBadges(url: item.url, duration: item.duration).clipShape(RoundedRectangle(cornerRadius: 10)) }
                 .aspectRatio(16 / 9, contentMode: .fit)
             Text(item.name).font(.footnote.weight(.semibold)).lineLimit(2).foregroundColor(.white)
-            Text(Fmt.bytes(item.size)).font(.caption2).foregroundColor(.secondary)
+            Text(subtitle(item)).font(.caption2).foregroundColor(.secondary).lineLimit(1)
         }
     }
     private func listCell(_ item: MediaItem) -> some View {
         HStack(spacing: 12) {
-            ZStack { ThumbView(url: item.url, cornerRadius: 8); MediaBadges(url: item.url).clipShape(RoundedRectangle(cornerRadius: 8)) }
+            ZStack { ThumbView(url: item.url, cornerRadius: 8); MediaBadges(url: item.url, duration: item.duration).clipShape(RoundedRectangle(cornerRadius: 8)) }
                 .frame(width: 140, height: 79)
             VStack(alignment: .leading, spacing: 4) {
                 Text(item.name).font(.subheadline.weight(.semibold)).lineLimit(2).foregroundColor(.white)
-                Text("\(Fmt.bytes(item.size)) · \(item.date.formatted(date: .abbreviated, time: .omitted))").font(.caption).foregroundColor(.secondary)
+                Text("\(subtitle(item)) · \(item.date.formatted(date: .abbreviated, time: .omitted))").font(.caption).foregroundColor(.secondary).lineLimit(1)
             }
             Spacer(minLength: 0)
         }
@@ -183,12 +205,16 @@ struct LibraryView: View {
     @EnvironmentObject var library: LibraryStore
     @EnvironmentObject var presenter: PlayerPresenter
     @ObservedObject var settings = AppSettings.shared
+    @ObservedObject var photos = PhotosLibrary.shared
     @State private var search = ""
     @State private var selecting = false
     @State private var selection = Set<URL>()
     @State private var newFolder = false
     @State private var newFolderName = ""
     @State private var moving: [URL] = []
+    @State private var showStorage = false
+    @State private var confirmMigration = false
+    @AppStorage("vp.photoCopiesPromptDismissed") private var migrationDismissed = false
 
     var sortMode: SortMode { SortMode(rawValue: settings.sortRaw) ?? .date }
 
@@ -198,12 +224,16 @@ struct LibraryView: View {
                 VStack(alignment: .leading, spacing: 18) {
                     if search.isEmpty {
                         storageHeader
+                        if library.storage.fromPhotosCount > 0 && !migrationDismissed { migrationBanner }
                         ContinueWatchingRow()
-                        if settings.folderView { folderSection } else { allVideosSection }
+                        if settings.folderView { folderSection } else {
+                            VStack(alignment: .leading, spacing: 10) {
+                                Text("All videos").font(.title3.bold()).padding(.horizontal, 16)
+                                AllVideosContent(selecting: selecting, selection: $selection)
+                            }
+                        }
                     } else {
-                        let r = library.sorted(library.allItems.filter { $0.fileName.localizedCaseInsensitiveContains(search) }, by: sortMode)
-                        Text("\(r.count) results").font(.caption).foregroundColor(.secondary).padding(.horizontal, 16)
-                        MediaCollection(items: r, grid: settings.gridMode, selecting: selecting, selection: $selection)
+                        AllVideosContent(search: search, selecting: selecting, selection: $selection)
                     }
                 }
                 .padding(.vertical, 8)
@@ -211,11 +241,12 @@ struct LibraryView: View {
             }
             .background(Color.bgVP.ignoresSafeArea())
             .navigationTitle("Library")
-            .searchable(text: $search, prompt: "Search videos")
-            .refreshable { library.refresh() }
+            .searchable(text: $search, prompt: "Search all videos")
+            .refreshable { library.refresh(); photos.reload() }
             .toolbar { toolbar }
             .safeAreaInset(edge: .bottom) { if selecting { selectionBar } }
             .navigationDestination(for: FolderItem.self) { f in FolderBrowserView(dir: f.url) }
+            .navigationDestination(for: AllVideosRoute.self) { r in AllVideosPage(route: r) }
             .alert("New folder", isPresented: $newFolder) {
                 TextField("Folder name", text: $newFolderName)
                 Button("Create") { library.createFolder(named: newFolderName, in: Paths.documents); newFolderName = "" }
@@ -223,6 +254,13 @@ struct LibraryView: View {
             }
             .sheet(isPresented: Binding(get: { !moving.isEmpty }, set: { if !$0 { moving = [] } })) {
                 FolderPicker { dest in library.move(moving, to: dest); moving = []; selection = []; selecting = false }
+            }
+            .sheet(isPresented: $showStorage) { StorageSheet() }
+            .confirmationDialog("Delete \(library.storage.fromPhotosCount) copied Photos videos?", isPresented: $confirmMigration, titleVisibility: .visible) {
+                Button("Delete copies (\(Fmt.bytes(library.storage.fromPhotos)))", role: .destructive) { library.removeCopies(includeImported: false); migrationDismissed = true }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text(photos.canRead ? "The originals stay in your Photos library and now show in All Videos. Watch progress and playlists move to the Photos versions where the names match." : "Allow Photos access first if you want them to keep showing in VPlayer — the originals stay in your Photos library.")
             }
         }
     }
@@ -240,9 +278,7 @@ struct LibraryView: View {
                     Label("Grid", systemImage: "square.grid.2x2").tag(true)
                     Label("List", systemImage: "list.bullet").tag(false)
                 }
-                Picker("Sort by", selection: $settings.sortRaw) {
-                    ForEach(SortMode.allCases) { Text($0.rawValue).tag($0.rawValue) }
-                }
+                SortPickerItems()
                 Button { newFolder = true } label: { Label("New folder", systemImage: "folder.badge.plus") }
             } label: { Image(systemName: "line.3.horizontal.decrease.circle") }
                 .accessibilityIdentifier("libraryOptions")
@@ -253,9 +289,33 @@ struct LibraryView: View {
         HStack(spacing: 10) {
             Label("\(library.allItems.count) videos", systemImage: "film.stack")
             Spacer()
-            Label("\(Fmt.bytes(library.storageUsed)) used", systemImage: "internaldrive")
+            Button { showStorage = true } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "internaldrive")
+                    Text("App storage: \(Fmt.bytes(library.storageUsed))")
+                    Image(systemName: "chevron.right").font(.system(size: 9, weight: .bold))
+                }
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("appStorageButton")
         }
         .font(.caption.weight(.medium)).foregroundColor(.secondary)
+        .padding(.horizontal, 16)
+    }
+
+    private var migrationBanner: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Label("Free up \(Fmt.bytes(library.storage.fromPhotos))", systemImage: "externaldrive.badge.minus").font(.subheadline.weight(.semibold))
+            Text("VPlayer now plays Photos videos straight from your library. The \(library.storage.fromPhotosCount) copies it made earlier are duplicates.")
+                .font(.caption).foregroundColor(.secondary)
+            HStack {
+                Button("Delete copies") { confirmMigration = true }.buttonStyle(.borderedProminent).accessibilityIdentifier("deletePhotoCopies")
+                Button("Keep") { migrationDismissed = true }.buttonStyle(.bordered)
+            }.tint(.accentVP).font(.footnote)
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.accentVP.opacity(0.12), in: RoundedRectangle(cornerRadius: 12))
         .padding(.horizontal, 16)
     }
 
@@ -263,16 +323,29 @@ struct LibraryView: View {
         let root = library.contents(of: Paths.documents)
         let special = ["Terabox Downloads", "Downloads"]
         let others = root.folders.filter { !special.contains($0.name) }
-        let rootFiles = library.sorted(root.files, by: sortMode)
+        let rootFiles = library.sorted(root.files, by: sortMode, ascending: settings.sortAscending)
+        let photoCount = library.allItems.filter { $0.source == .photos }.count
         return VStack(alignment: .leading, spacing: 10) {
             Text("Folders").font(.title3.bold()).padding(.horizontal, 16)
             VStack(spacing: 8) {
+                NavigationLink(value: AllVideosRoute(filter: .all)) {
+                    SmartFolderRow(title: "All Videos", icon: "square.stack.fill", subtitle: "\(library.allItems.count) videos · Photos, Files & downloads")
+                }.accessibilityIdentifier("folder_All Videos")
+                NavigationLink(value: AllVideosRoute(filter: .photos)) {
+                    SmartFolderRow(title: "Photos", icon: "photo.on.rectangle.angled",
+                                   subtitle: photos.canRead ? "\(photoCount) videos\(photos.isLimited ? " · limited access" : "") · no copies" : (photos.isDenied ? "Access off — tap to fix" : "Tap to show your Photos videos"))
+                }.accessibilityIdentifier("folder_Photos")
                 NavigationLink(value: FolderItem(url: Paths.terabox)) { FolderRow(url: Paths.terabox, icon: "cloud.fill") }.accessibilityIdentifier("folder_Terabox Downloads")
                 NavigationLink(value: FolderItem(url: Paths.downloads)) { FolderRow(url: Paths.downloads, icon: "arrow.down.circle.fill") }
                 ForEach(others) { f in NavigationLink(value: f) { FolderRow(url: f.url) }.accessibilityIdentifier("folder_\(f.name)") }
-                ForEach(library.linkedFolders) { lf in
+                ForEach(library.linkedFolderEntries) { lf in
                     if let u = library.url(for: lf) {
-                        NavigationLink(value: FolderItem(url: u)) { FolderRow(url: u, icon: "link", subtitle: "Linked folder") }
+                        NavigationLink(value: FolderItem(url: u)) { FolderRow(url: u, icon: "link", subtitle: "Linked from Files · no copy") }
+                    }
+                }
+                if !library.linkedFileEntries.isEmpty {
+                    NavigationLink(value: AllVideosRoute(filter: .files, linkedOnly: true)) {
+                        SmartFolderRow(title: "Linked files", icon: "link", subtitle: "\(library.linkedFileEntries.count) files from Files · no copy")
                     }
                 }
             }
@@ -286,23 +359,6 @@ struct LibraryView: View {
         .id(library.refreshToken)
     }
 
-    private var allVideosSection: some View {
-        let items = library.sorted(library.allItems, by: sortMode)
-        return VStack(alignment: .leading, spacing: 10) {
-            Text("All videos").font(.title3.bold()).padding(.horizontal, 16)
-            if items.isEmpty { emptyState }
-            MediaCollection(items: items, grid: settings.gridMode, selecting: selecting, selection: $selection)
-        }
-    }
-
-    private var emptyState: some View {
-        VStack(spacing: 10) {
-            Image(systemName: "film.stack").font(.largeTitle).foregroundColor(.secondary)
-            Text("No videos yet").font(.headline)
-            Text("Import from Photos or Files in Sources, download in Network, or use “Open in VPlayer” from any app.").font(.caption).foregroundColor(.secondary).multilineTextAlignment(.center)
-        }.frame(maxWidth: .infinity).padding(30)
-    }
-
     private var selectionBar: some View {
         HStack(spacing: 22) {
             Text("\(selection.count) selected").font(.subheadline.weight(.semibold))
@@ -312,8 +368,9 @@ struct LibraryView: View {
                 Button { library.createPlaylist("", with: Array(selection)); selecting = false } label: { Label("New playlist", systemImage: "plus") }
                 ForEach(library.playlists) { p in Button(p.name) { library.add(Array(selection), toPlaylist: p.id); selecting = false } }
             } label: { Image(systemName: "text.badge.plus") }.disabled(selection.isEmpty).accessibilityIdentifier("selectionAddToPlaylist")
-            Button { moving = Array(selection) } label: { Image(systemName: "folder") }.disabled(selection.isEmpty)
-            Button(role: .destructive) { library.delete(Array(selection)); selection = []; selecting = false } label: { Image(systemName: "trash") }.disabled(selection.isEmpty)
+            Button { moving = Array(selection).filter { $0.isFileURL && $0.path.hasPrefix(Paths.documents.path) } } label: { Image(systemName: "folder") }.disabled(selection.isEmpty)
+            Button(role: .destructive) { library.delete(Array(selection)); selection = []; selecting = false } label: { Image(systemName: "trash") }
+                .disabled(selection.isEmpty || !selection.contains { $0.isFileURL })
         }
         .font(.title3)
         .padding(.horizontal, 20).padding(.vertical, 12)
@@ -321,11 +378,30 @@ struct LibraryView: View {
     }
 }
 
+struct SmartFolderRow: View {
+    let title: String
+    let icon: String
+    let subtitle: String
+    var body: some View {
+        HStack(spacing: 14) {
+            Image(systemName: icon).font(.title2).foregroundColor(.accentVP).frame(width: 44, height: 44)
+                .background(Color.accentVP.opacity(0.14), in: RoundedRectangle(cornerRadius: 10))
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title).font(.subheadline.weight(.semibold)).foregroundColor(.white)
+                Text(subtitle).font(.caption).foregroundColor(.secondary).lineLimit(1)
+            }
+            Spacer()
+            Image(systemName: "chevron.right").font(.caption).foregroundColor(.secondary)
+        }
+        .padding(10).background(Color.cardVP, in: RoundedRectangle(cornerRadius: 12))
+    }
+}
+
 struct ContinueWatchingRow: View {
     @EnvironmentObject var presenter: PlayerPresenter
     @EnvironmentObject var library: LibraryStore
     var body: some View {
-        let recents = PlaybackStore.shared.recentURLs().filter { PlaybackStore.shared.position($0) > 3 || !$0.isFileURL }.prefix(12)
+        let recents = PlaybackStore.shared.recentURLs().filter { PlaybackStore.shared.position($0) > 3 || !$0.isLocalMedia }.prefix(12)
         if !recents.isEmpty {
             VStack(alignment: .leading, spacing: 10) {
                 HStack {
@@ -369,7 +445,7 @@ struct FolderBrowserView: View {
 
     var body: some View {
         let c = library.contents(of: dir)
-        let files = library.sorted(c.files, by: SortMode(rawValue: settings.sortRaw) ?? .date)
+        let files = library.sorted(c.files, by: SortMode(rawValue: settings.sortRaw) ?? .date, ascending: settings.sortAscending)
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
                 if !files.isEmpty {
@@ -409,7 +485,7 @@ struct FolderBrowserView: View {
                 Button(selecting ? "Done" : "Select") { selecting.toggle(); selection = [] }
                 Menu {
                     Picker("View", selection: $settings.gridMode) { Text("Grid").tag(true); Text("List").tag(false) }
-                    Picker("Sort by", selection: $settings.sortRaw) { ForEach(SortMode.allCases) { Text($0.rawValue).tag($0.rawValue) } }
+                    SortPickerItems()
                     if dir.path.hasPrefix(Paths.documents.path) { Button { newFolder = true } label: { Label("New folder", systemImage: "folder.badge.plus") } }
                 } label: { Image(systemName: "ellipsis.circle") }
             }

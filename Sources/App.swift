@@ -33,6 +33,7 @@ final class PlayerPresenter: ObservableObject {
 /// Seeds sample media when launched by UI tests (`-uitest`).
 enum TestSupport {
     static var isUITest: Bool { ProcessInfo.processInfo.arguments.contains("-uitest") }
+    static var isUnitTest: Bool { ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil }
     static func prepareIfNeeded() {
         guard isUITest else { return }
         let fm = FileManager.default
@@ -84,6 +85,12 @@ struct VPlayerApp: App {
             _ = try? Paths.importCopy(url, to: Paths.imported)
             library.refresh(); return
         }
+        // Opened in place (LSSupportsOpeningDocumentsInPlace): link it, no copy.
+        if !url.path.contains("/Inbox/") && !Paths.norm(url.path).hasPrefix(Paths.norm(Paths.documents.path)) {
+            if let linked = library.linkFiles([url]).first { presenter.play([linked], index: 0); return }
+        }
+        // The sending app only allowed a copy (it lands in Inbox): move it to Imported, where it's
+        // counted under App storage › Imported copies.
         do {
             let local = try Paths.importCopy(url, to: Paths.imported, move: url.path.contains("/Inbox/"))
             library.refresh()
@@ -119,6 +126,17 @@ struct RootView: View {
             }
         }
         .animation(.spring(response: 0.35, dampingFraction: 0.85), value: presenter.minimized)
-        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in LibraryStore.shared.refresh() }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
+            LibraryStore.shared.refresh()
+            PhotosLibrary.shared.refreshStatus()
+        }
+        .task {
+            // Ask once for Photos access so All Videos can show Photos videos (read in place, never copied).
+            let p = PhotosLibrary.shared
+            if !TestSupport.isUITest && !TestSupport.isUnitTest && p.notAsked && !UserDefaults.standard.bool(forKey: "vp.photosAsked") {
+                try? await Task.sleep(nanoseconds: 800_000_000)
+                p.requestAccess()
+            }
+        }
     }
 }

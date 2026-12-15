@@ -26,7 +26,8 @@ targets:
         UISupportsDocumentBrowser: false
         UIBackgroundModes: [audio, fetch]
         UIRequiresFullScreen: false
-        NSPhotoLibraryUsageDescription: "VPlayer lets you pick videos from your Photos to play."
+        NSPhotoLibraryUsageDescription: "VPlayer shows and plays the videos in your Photos library directly, without copying them."
+        PHPhotoLibraryPreventAutomaticLimitedAccessAlert: true
         NSPhotoLibraryAddUsageDescription: "VPlayer saves screenshots and videos to your Photos."
         NSLocalNetworkUsageDescription: "VPlayer streams videos from your local network."
         NSAppTransportSecurity:

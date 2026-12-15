@@ -135,75 +135,101 @@ struct AddVideosSheet: View {
 }
 
 // MARK: Sources (Photos + Files + linked folders)
-struct PickedMovie: Transferable {
-    let url: URL
-    static var transferRepresentation: some TransferRepresentation {
-        FileRepresentation(contentType: .movie) { m in SentTransferredFile(m.url) } importing: { received in
-            let dest = Paths.unique(in: Paths.photos, name: received.file.lastPathComponent)
-            try FileManager.default.copyItem(at: received.file, to: dest)
-            return PickedMovie(url: dest)
-        }
-    }
-}
-
 struct SourcesView: View {
+    enum PickMode { case linkFiles, copyFiles, linkFolder }
     @EnvironmentObject var library: LibraryStore
     @EnvironmentObject var presenter: PlayerPresenter
-    @State private var photoItems: [PhotosPickerItem] = []
-    @State private var importingFiles = false
-    @State private var linkingFolder = false
+    @ObservedObject var photos = PhotosLibrary.shared
+    @State private var picking = false
+    @State private var pickMode: PickMode = .linkFiles
     @State private var busy: String?
-    @State private var lastImported: [URL] = []
+    @State private var lastAdded: [URL] = []
 
     var body: some View {
         NavigationStack {
             List {
                 Section {
-                    PhotosPicker(selection: $photoItems, maxSelectionCount: 50, matching: .videos, photoLibrary: .shared()) {
-                        sourceRow("photo.on.rectangle.angled", "Photos", "Import videos from your Photos library")
-                    }.accessibilityIdentifier("photosSource")
-                    Button { importingFiles = true } label: { sourceRow("doc.fill", "Files", "Copy videos & subtitles from Files, iCloud, USB") }
+                    Button { photosTapped() } label: { sourceRow("photo.on.rectangle.angled", "Photos", photosSubtitle) }
+                        .accessibilityIdentifier("photosSource")
+                    Button { pick(.linkFiles) } label: { sourceRow("doc.fill", "Files", "Add videos from Files, iCloud Drive, USB — linked in place, no copy") }
                         .accessibilityIdentifier("filesSource")
-                    Button { linkingFolder = true } label: { sourceRow("folder.badge.plus", "Link a folder", "Keep a Files folder (e.g. Downloads, Terabox) in your library without copying") }
+                    Button { pick(.linkFolder) } label: { sourceRow("folder.badge.plus", "Link a folder", "Keep a whole Files folder (e.g. Downloads) in your library — subfolders included, no copy") }
                         .accessibilityIdentifier("linkFolderSource")
                     Button {
                         if let u = URL(string: "shareddocuments://" + Paths.documents.path) { UIApplication.shared.open(u) }
                     } label: { sourceRow("iphone", "Open VPlayer in Files", "On My iPhone › VPlayer — drop videos there from Files or a PC") }
-                } header: { Text("Add videos") }
+                } header: { Text("Add videos") } footer: { Text("Photos and Files videos all show up in Library › All Videos, without using extra space.") }
+                Section {
+                    Button { pick(.copyFiles) } label: { sourceRow("square.and.arrow.down.on.square", "Copy files into VPlayer", "Only for files you want to keep after unplugging a USB drive (uses space)") }
+                        .accessibilityIdentifier("copyFilesSource")
+                }
                 if let b = busy { Section { HStack { ProgressView(); Text(b) } } }
-                if !lastImported.isEmpty {
-                    Section("Just imported") {
-                        ForEach(lastImported, id: \.self) { u in
-                            Button { presenter.play(lastImported, index: lastImported.firstIndex(of: u) ?? 0) } label: { Label(u.lastPathComponent, systemImage: "play.circle") }
+                if !lastAdded.isEmpty {
+                    Section("Just added") {
+                        ForEach(lastAdded, id: \.self) { u in
+                            Button { presenter.play(lastAdded, index: lastAdded.firstIndex(of: u) ?? 0) } label: { Label(u.lastPathComponent, systemImage: "play.circle") }
                         }
                     }
                 }
                 Section("Linked folders") {
-                    if library.linkedFolders.isEmpty { Text("None yet. Tap “Link a folder”.").foregroundColor(.secondary) }
-                    ForEach(library.linkedFolders) { lf in
+                    if library.linkedFolderEntries.isEmpty { Text("None yet. Tap “Link a folder”.").foregroundColor(.secondary) }
+                    ForEach(library.linkedFolderEntries) { lf in
                         if let u = library.url(for: lf) {
                             NavigationLink(value: FolderItem(url: u)) { Label(lf.name, systemImage: "link") }
                         } else {
                             Label("\(lf.name) (unavailable)", systemImage: "exclamationmark.triangle").foregroundColor(.secondary)
                         }
                     }
-                    .onDelete { idx in idx.map { library.linkedFolders[$0] }.forEach(library.removeLinked) }
+                    .onDelete { idx in idx.map { library.linkedFolderEntries[$0] }.forEach(library.removeLinked) }
+                }
+                if !library.linkedFileEntries.isEmpty {
+                    Section {
+                        ForEach(library.linkedFileEntries) { lf in
+                            if let u = library.url(for: lf) {
+                                Button { presenter.play([u], index: 0) } label: { Label(lf.name, systemImage: "doc") }
+                            } else {
+                                Label("\(lf.name) (unavailable)", systemImage: "exclamationmark.triangle").foregroundColor(.secondary)
+                            }
+                        }
+                        .onDelete { idx in idx.map { library.linkedFileEntries[$0] }.forEach(library.removeLinked) }
+                    } header: { Text("Linked files") } footer: { Text("Swipe to remove from VPlayer. The file stays in Files.") }
                 }
                 Section("Open in VPlayer") {
-                    Text("In any app (Files, Telegram, Safari downloads, Terabox app), tap Share › VPlayer to copy the video in and play it.").font(.footnote).foregroundColor(.secondary)
+                    Text("In any app (Files, Telegram, Safari downloads, Terabox app), tap Share › VPlayer. Files from the Files app open in place; apps that only send a copy put it in Imported (see App storage in Library).").font(.footnote).foregroundColor(.secondary)
                 }
             }
             .navigationTitle("Sources")
             .navigationDestination(for: FolderItem.self) { f in FolderBrowserView(dir: f.url) }
-            .onChange(of: photoItems) { _, items in importPhotos(items) }
-            .fileImporter(isPresented: $importingFiles, allowedContentTypes: MediaFormats.importTypes + [.item], allowsMultipleSelection: true) { r in
-                if case .success(let urls) = r { importFiles(urls) }
+            .fileImporter(isPresented: $picking,
+                          allowedContentTypes: pickMode == .linkFolder ? [.folder] : MediaFormats.importTypes + [.item],
+                          allowsMultipleSelection: pickMode != .linkFolder) { r in
+                guard case .success(let urls) = r else { return }
+                switch pickMode {
+                case .linkFolder: if let u = urls.first { library.addLinkedFolder(u) }
+                case .linkFiles: linkFiles(urls)
+                case .copyFiles: copyFiles(urls)
+                }
             }
-            .background(EmptyView().fileImporter(isPresented: $linkingFolder, allowedContentTypes: [.folder]) { r in
-                if case .success(let u) = r { library.addLinkedFolder(u) }
-            })
         }
     }
+
+    private var photosSubtitle: String {
+        if photos.canRead {
+            let n = library.allItems.filter { $0.source == .photos }.count
+            return photos.isLimited ? "\(n) videos · limited access — tap to select more" : "\(n) videos shown straight from Photos — no copies"
+        }
+        if photos.isDenied { return "Access is off — tap to open Settings" }
+        return "Tap to show all your Photos videos (read in place, no copies)"
+    }
+
+    private func photosTapped() {
+        if photos.notAsked { photos.requestAccess() }
+        else if photos.isDenied { if let u = URL(string: UIApplication.openSettingsURLString) { UIApplication.shared.open(u) } }
+        else if photos.isLimited { photos.presentLimitedPicker() }
+        else { photos.reload() }
+    }
+
+    private func pick(_ m: PickMode) { pickMode = m; picking = true }
 
     private func sourceRow(_ icon: String, _ title: String, _ sub: String) -> some View {
         HStack(spacing: 14) {
@@ -215,27 +241,20 @@ struct SourcesView: View {
         }
     }
 
-    private func importPhotos(_ items: [PhotosPickerItem]) {
-        guard !items.isEmpty else { return }
-        busy = "Importing \(items.count) from Photos…"
-        Task {
-            var out: [URL] = []
-            for it in items {
-                if let m = try? await it.loadTransferable(type: PickedMovie.self) { out.append(m.url) }
-            }
-            await MainActor.run {
-                busy = nil; photoItems = []; lastImported = out; library.refresh()
-                if out.count == 1 { presenter.play(out, index: 0) }
-            }
-        }
+    /// Default: link in place (security-scoped bookmarks). Subtitle files are tiny, so they're copied.
+    private func linkFiles(_ urls: [URL]) {
+        let subs = urls.filter(MediaFormats.isSubtitle)
+        for s in subs { _ = try? Paths.importCopy(s, to: Paths.imported) }
+        let media = urls.filter { !MediaFormats.isSubtitle($0) }
+        lastAdded = library.linkFiles(media).filter(MediaFormats.isMedia)
     }
 
-    func importFiles(_ urls: [URL]) {
+    func copyFiles(_ urls: [URL]) {
         busy = "Copying \(urls.count) file(s)…"
         DispatchQueue.global(qos: .userInitiated).async {
             var out: [URL] = []
             for u in urls { if let d = try? Paths.importCopy(u, to: Paths.imported), MediaFormats.isMedia(d) { out.append(d) } }
-            DispatchQueue.main.async { busy = nil; lastImported = out; library.refresh() }
+            DispatchQueue.main.async { busy = nil; lastAdded = out; library.refresh() }
         }
     }
 }
@@ -312,6 +331,7 @@ struct SettingsView: View {
     @ObservedObject var s = AppSettings.shared
     @EnvironmentObject var library: LibraryStore
     @State private var cleared = false
+    @State private var showStorage = false
     var body: some View {
         NavigationStack {
             Form {
@@ -341,8 +361,9 @@ struct SettingsView: View {
                     }
                 }
                 Section("Storage") {
-                    LabeledContent("Library size", value: Fmt.bytes(library.storageUsed))
-                    LabeledContent("Videos", value: "\(library.allItems.count)")
+                    Button { showStorage = true } label: { LabeledContent("App storage", value: Fmt.bytes(library.storageUsed)) }
+                        .foregroundColor(.primary)
+                    LabeledContent("Videos (all sources)", value: "\(library.allItems.count)")
                     Button("Clear thumbnail cache") { Thumbnails.shared.clearAll(); cleared = true }
                     Button("Clear watch history", role: .destructive) { PlaybackStore.shared.clearRecents(); library.refreshToken = UUID() }
                 }
@@ -353,6 +374,7 @@ struct SettingsView: View {
             }
             .navigationTitle("Settings")
             .alert("Thumbnails cleared", isPresented: $cleared) { Button("OK") {} }
+            .sheet(isPresented: $showStorage) { StorageSheet() }
         }
     }
 }

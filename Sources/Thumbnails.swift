@@ -21,15 +21,26 @@ final class Thumbnails: NSObject {
         return Paths.caches.appendingPathComponent(String(digest.prefix(32)) + ".jpg")
     }
 
-    func forget(_ url: URL) { cache.removeObject(forKey: url.path as NSString) }
+    private func cacheKey(_ url: URL) -> String { url.isPhotoAsset ? url.absoluteString : url.path }
+    func forget(_ url: URL) { cache.removeObject(forKey: cacheKey(url) as NSString) }
     func clearAll() {
         cache.removeAllObjects()
         try? FileManager.default.removeItem(at: Paths.caches)
     }
 
-    func cached(_ url: URL) -> UIImage? { cache.object(forKey: url.path as NSString) }
+    func cached(_ url: URL) -> UIImage? { cache.object(forKey: cacheKey(url) as NSString) }
 
     func thumbnail(for url: URL, completion: @escaping (UIImage?) -> Void) {
+        if url.isPhotoAsset {
+            // Straight from Photos (PHCachingImageManager); may deliver a quick low-res image first.
+            if let c = cached(url) { completion(c); return }
+            let k = cacheKey(url)
+            PhotosLibrary.shared.thumbnail(for: url) { img, isFinal in
+                if isFinal, let img { self.cache.setObject(img, forKey: k as NSString) }
+                if img != nil || isFinal { completion(img) }
+            }
+            return
+        }
         guard url.isFileURL else { completion(nil); return }
         if let c = cached(url) { completion(c); return }
         let key = url.path

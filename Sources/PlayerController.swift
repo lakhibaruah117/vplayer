@@ -131,6 +131,10 @@ final class PlayerController: NSObject, ObservableObject {
     private var savedVideoTrack: Int32 = 0
     private var shuffleOrder: [Int] = []
     private var closed = false
+    private var photoRequest: PHImageRequestID?
+    private var loadToken = UUID()
+    /// File URL PhotoKit handed back for a Photos asset (lets VLC take over if AVPlayer fails).
+    private var photoFileURL: [URL: URL] = [:]
     let settings = AppSettings.shared
 
     var currentURL: URL? { playlist.indices.contains(index) ? playlist[index] : nil }
@@ -183,6 +187,12 @@ final class PlayerController: NSObject, ObservableObject {
         container.videoSize = .zero; zoom = 1
         pendingResume = keepPosition ? keep : (settings.resume ? PlaybackStore.shared.position(url) : 0)
         if pendingResume < 3 { pendingResume = 0 }
+        loadToken = UUID()
+        if url.isPhotoAsset {
+            loadPhotoAsset(url, engineOverride: engineOverride)
+            updateNowPlaying()
+            return
+        }
         engine = engineOverride ?? chooseEngine(for: url)
         // auto-load sidecar subtitle with same name
         let sidecar = sidecarSubtitle(for: url)
@@ -216,12 +226,48 @@ final class PlayerController: NSObject, ObservableObject {
         p.rate = rate
     }
 
-    private func loadAV(_ url: URL) {
+    /// Photos library video: played straight from PhotoKit (no copy). iCloud-only videos are
+    /// downloaded/streamed by Photos with a progress toast.
+    private func loadPhotoAsset(_ url: URL, engineOverride: EngineKind?) {
+        if engineOverride == .vlc, let file = photoFileURL[url] { engine = .vlc; loadVLC(file); return }
+        engine = .av
         container.usingAV = true
+        isBuffering = true
+        let token = loadToken
+        var lastPct = -1
+        photoRequest = PhotosLibrary.shared.requestAVAsset(for: url, progress: { [weak self] p in
+            let pct = Int(p * 100)
+            guard pct != lastPct else { return }
+            lastPct = pct
+            DispatchQueue.main.async {
+                guard let self, self.loadToken == token, pct < 100 else { return }
+                self.toast = "Getting video from iCloud… \(pct)%"
+            }
+        }, completion: { [weak self] asset, err in
+            DispatchQueue.main.async {
+                guard let self, self.loadToken == token, !self.closed else { return }
+                self.photoRequest = nil
+                if self.toast?.hasPrefix("Getting video from iCloud") == true { self.toast = nil }
+                guard let asset else {
+                    self.isBuffering = false
+                    if let err { self.errorMessage = err }
+                    return
+                }
+                if let u = (asset as? AVURLAsset)?.url, u.isFileURL { self.photoFileURL[url] = u }
+                self.loadAV(asset: asset)
+            }
+        })
+    }
+
+    private func loadAV(_ url: URL) {
         var options: [String: Any] = [:]
         if !request.cookies.isEmpty { options[AVURLAssetHTTPCookiesKey] = request.cookies }
         if !request.httpHeaders.isEmpty { options["AVURLAssetHTTPHeaderFieldsKey"] = request.httpHeaders }
-        let asset = AVURLAsset(url: url, options: options)
+        loadAV(asset: AVURLAsset(url: url, options: options))
+    }
+
+    private func loadAV(asset: AVAsset) {
+        container.usingAV = true
         let item = AVPlayerItem(asset: asset)
         let out = AVPlayerItemVideoOutput(pixelBufferAttributes: [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA])
         item.add(out)
@@ -266,7 +312,9 @@ final class PlayerController: NSObject, ObservableObject {
         case .failed:
             let msg = item.error?.localizedDescription ?? "Playback failed"
             // Fall back to VLC for local/remote files AVPlayer can't open
-            if request.cookies.isEmpty, let i = Optional(index) {
+            if let u = currentURL, u.isPhotoAsset, photoFileURL[u] == nil {
+                errorMessage = msg // edited/slo-mo compositions have no file VLC could open
+            } else if request.cookies.isEmpty, let i = Optional(index) {
                 showToast("AVPlayer failed, switching to VLC")
                 load(index: i, engineOverride: .vlc)
             } else { errorMessage = msg }
@@ -312,6 +360,7 @@ final class PlayerController: NSObject, ObservableObject {
 
     // MARK: Teardown
     private func teardownEngines() {
+        if let r = photoRequest { PhotosLibrary.shared.cancel(r); photoRequest = nil }
         if let v = vlc { v.delegate = nil; v.stop(); v.drawable = nil }
         vlc = nil
         if let o = avTimeObs { av?.removeTimeObserver(o) }
@@ -327,6 +376,7 @@ final class PlayerController: NSObject, ObservableObject {
     func close() {
         guard !closed else { return }
         closed = true
+        loadToken = UUID()
         saveProgress()
         sleepTimer?.invalidate()
         teardownEngines()

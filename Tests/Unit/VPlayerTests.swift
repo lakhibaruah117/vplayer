@@ -223,3 +223,202 @@ final class DownloadManagerTests: XCTestCase {
         XCTAssertFalse(TeraboxModel.isVideoName("cover.jpg"))
     }
 }
+
+// MARK: - All Videos: merge / filter / sort / sources
+
+final class LibraryQueryTests: XCTestCase {
+    private func item(_ name: String, _ source: MediaSource, size: Int64 = 0, created: TimeInterval = 0, added: TimeInterval = 0, dur: Double? = nil) -> MediaItem {
+        let url: URL
+        switch source {
+        case .photos: url = PhotoURL.make(id: "ID-\(name)/L0/001", name: name)
+        case .linked: url = URL(fileURLWithPath: "/tmp/linked/\(name)")
+        case .downloaded: url = Paths.downloads.appendingPathComponent(name)
+        case .app: url = Paths.imported.appendingPathComponent(name)
+        }
+        return MediaItem(url: url, size: size, date: Date(timeIntervalSince1970: created), dateAdded: Date(timeIntervalSince1970: added), duration: dur, source: source)
+    }
+
+    func testMergeDropsDuplicates() {
+        let a = item("a.mp4", .linked), b = item("b.mov", .photos), c = item("c.mkv", .downloaded)
+        let merged = LibraryQuery.merge([[a, c], [b, a, c]])
+        XCTAssertEqual(merged.map(\.fileName), ["a.mp4", "c.mkv", "b.mov"])
+    }
+
+    func testMergeTreatsPrivateVarPathsAsSame() {
+        let a = MediaItem(url: URL(fileURLWithPath: "/var/mobile/x/v.mp4"), size: 1, date: .distantPast, dateAdded: .distantPast, duration: nil, source: .linked)
+        let b = MediaItem(url: URL(fileURLWithPath: "/private/var/mobile/x/v.mp4"), size: 1, date: .distantPast, dateAdded: .distantPast, duration: nil, source: .linked)
+        XCTAssertEqual(LibraryQuery.merge([[a], [b]]).count, 1)
+    }
+
+    func testFilterBySourceAndSearch() {
+        let items = [item("Holiday.mov", .photos), item("Movie.mkv", .linked), item("Ep 1.mp4", .downloaded), item("Clip.mp4", .app)]
+        XCTAssertEqual(LibraryQuery.filter(items).count, 4)
+        XCTAssertEqual(LibraryQuery.filter(items, source: .photos).map(\.fileName), ["Holiday.mov"])
+        XCTAssertEqual(Set(LibraryQuery.filter(items, source: .files).map(\.fileName)), ["Movie.mkv", "Clip.mp4"])
+        XCTAssertEqual(LibraryQuery.filter(items, source: .downloaded).map(\.fileName), ["Ep 1.mp4"])
+        XCTAssertEqual(LibraryQuery.filter(items, search: "mov").map(\.fileName), ["Holiday.mov", "Movie.mkv"])
+        XCTAssertEqual(LibraryQuery.filter(items, source: .photos, search: "movie").count, 0)
+    }
+
+    func testSortAllModesBothDirections() {
+        let a = item("Episode 2.mp4", .linked, size: 300, created: 10, added: 300, dur: 60)
+        let b = item("episode 10.mp4", .photos, size: 100, created: 30, added: 100, dur: 600)
+        let c = item("Alpha.mkv", .downloaded, size: 200, created: 20, added: 200, dur: 5)
+        let all = [a, b, c]
+        func names(_ m: SortMode, _ asc: Bool?) -> [String] { LibraryQuery.sort(all, by: m, ascending: asc).map(\.name) }
+        // name: natural (2 before 10), case-insensitive, default A→Z
+        XCTAssertEqual(names(.name, nil), ["Alpha", "Episode 2", "episode 10"])
+        XCTAssertEqual(names(.name, false), ["episode 10", "Episode 2", "Alpha"])
+        // date added: default newest first
+        XCTAssertEqual(names(.date, nil), ["Episode 2", "Alpha", "episode 10"])
+        XCTAssertEqual(names(.date, true), ["episode 10", "Alpha", "Episode 2"])
+        // date created
+        XCTAssertEqual(names(.created, false), ["episode 10", "Alpha", "Episode 2"])
+        XCTAssertEqual(names(.created, true), ["Episode 2", "Alpha", "episode 10"])
+        // size
+        XCTAssertEqual(names(.size, nil), ["Episode 2", "Alpha", "episode 10"])
+        XCTAssertEqual(names(.size, true), ["episode 10", "Alpha", "Episode 2"])
+        // duration
+        XCTAssertEqual(names(.duration, nil), ["episode 10", "Episode 2", "Alpha"])
+        XCTAssertEqual(names(.duration, true), ["Alpha", "Episode 2", "episode 10"])
+    }
+
+    func testSortTiesFallBackToName() {
+        let x = item("b.mp4", .app, size: 5), y = item("a.mp4", .app, size: 5)
+        XCTAssertEqual(LibraryQuery.sort([x, y], by: .size).map(\.fileName), ["a.mp4", "b.mp4"])
+    }
+
+    func testDurationProviderIsUsed() {
+        let x = item("x.mp4", .app), y = item("y.mp4", .app)
+        let sorted = LibraryQuery.sort([x, y], by: .duration, ascending: false) { $0.fileName == "y.mp4" ? 99 : 1 }
+        XCTAssertEqual(sorted.map(\.fileName), ["y.mp4", "x.mp4"])
+    }
+
+    func testSortModeDefaultsAndLegacyRawValue() {
+        XCTAssertEqual(SortMode(rawValue: "Date"), .date) // old saved setting still decodes
+        XCTAssertTrue(SortMode.name.defaultAscending)
+        XCTAssertFalse(SortMode.size.defaultAscending)
+        XCTAssertEqual(SortMode.allCases.count, 5)
+    }
+
+    func testMatchCopiesToPhotos() {
+        let photos = [item("IMG_0001.MOV", .photos), item("IMG_0002.MOV", .photos)]
+        let c1 = MediaItem(url: Paths.documents.appendingPathComponent("From Photos/IMG_0001.MOV"), size: 1, date: .distantPast, dateAdded: .distantPast, duration: nil, source: .app)
+        let c2 = MediaItem(url: Paths.documents.appendingPathComponent("From Photos/img_0002 (2).mov"), size: 1, date: .distantPast, dateAdded: .distantPast, duration: nil, source: .app)
+        let c3 = MediaItem(url: Paths.documents.appendingPathComponent("From Photos/other.mp4"), size: 1, date: .distantPast, dateAdded: .distantPast, duration: nil, source: .app)
+        let m = LibraryQuery.matchCopies([c1, c2, c3], to: photos)
+        XCTAssertEqual(m[c1.url], photos[0].url)
+        XCTAssertEqual(m[c2.url], photos[1].url)
+        XCTAssertNil(m[c3.url])
+    }
+}
+
+final class PhotoURLAndSourceTests: XCTestCase {
+    func testPhotoURLRoundTrip() {
+        let id = "9F983DBA-EC35-42B8-8773-B597CF782EDD/L0/001"
+        let u = PhotoURL.make(id: id, name: "My Clip #1.MOV")
+        XCTAssertTrue(u.isPhotoAsset)
+        XCTAssertTrue(u.isLocalMedia)
+        XCTAssertFalse(u.isFileURL)
+        XCTAssertEqual(PhotoURL.id(of: u), id)
+        XCTAssertEqual(u.lastPathComponent, "My Clip #1.MOV")
+        XCTAssertEqual(u.pathExtension, "MOV")
+        XCTAssertEqual(MediaSource.classify(u), .photos)
+        // survives a string round trip (how playlists / history store it)
+        let again = URL(string: u.absoluteString)!
+        XCTAssertEqual(PhotoURL.id(of: again), id)
+        XCTAssertNil(PhotoURL.id(of: URL(fileURLWithPath: "/a.mp4")))
+    }
+
+    func testClassifyFileLocations() {
+        XCTAssertEqual(MediaSource.classify(Paths.downloads.appendingPathComponent("a.mp4")), .downloaded)
+        XCTAssertEqual(MediaSource.classify(Paths.terabox.appendingPathComponent("Show/a.mkv")), .downloaded)
+        XCTAssertEqual(MediaSource.classify(Paths.imported.appendingPathComponent("a.mp4")), .app)
+        XCTAssertEqual(MediaSource.classify(URL(fileURLWithPath: "/private/var/mobile/Library/Mobile Documents/x.mp4")), .linked)
+        XCTAssertEqual(LibraryStore.storageKind(Paths.imported.appendingPathComponent("x.mp4")), .imported)
+        XCTAssertEqual(LibraryStore.storageKind(Paths.documents.appendingPathComponent("From Photos/x.mp4")), .fromPhotos)
+        XCTAssertEqual(LibraryStore.storageKind(Paths.terabox.appendingPathComponent("x.mp4")), .downloads)
+        XCTAssertEqual(LibraryStore.storageKind(Paths.documents.appendingPathComponent("Samples/x.mp4")), .other)
+    }
+
+    func testProgressHistoryAndPlaylistsWithPhotoAsset() {
+        let u = PhotoURL.make(id: "UT-\(UUID().uuidString)/L0/001", name: "IMG_9.MOV")
+        PlaybackStore.shared.save(position: 30, duration: 100, for: u)
+        XCTAssertEqual(PlaybackStore.shared.position(u), 30, accuracy: 0.01)
+        XCTAssertTrue(PlaybackStore.shared.recentURLs().contains(u))
+        let lib = LibraryStore.shared
+        let p = lib.createPlaylist("UT Photos", with: [u])
+        XCTAssertEqual(lib.urls(of: lib.playlists.first { $0.id == p.id }!), [u])
+        lib.deletePlaylist(p.id)
+        PlaybackStore.shared.removeRecent(u)
+    }
+
+    func testRemapPrefixKeepsProgress() {
+        let old = "/tmp/UT-old-\(UUID().uuidString)", new = "/tmp/UT-new-\(UUID().uuidString)"
+        let a = URL(fileURLWithPath: old + "/ep1.mkv")
+        PlaybackStore.shared.save(position: 12, duration: 100, for: a)
+        PlaybackStore.shared.remapPrefix(from: old, to: new)
+        XCTAssertEqual(PlaybackStore.shared.position(URL(fileURLWithPath: new + "/ep1.mkv")), 12, accuracy: 0.01)
+    }
+}
+
+final class LinkedAndStorageTests: XCTestCase {
+    private func waitRefresh() {
+        let exp = expectation(description: "refresh")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { exp.fulfill() }
+        wait(for: [exp], timeout: 5)
+    }
+
+    func testLinkFileInPlaceNoCopy() throws {
+        let lib = LibraryStore.shared
+        let outside = FileManager.default.temporaryDirectory.appendingPathComponent("UTLinked-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: outside, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: outside) }
+        let f = outside.appendingPathComponent("linked movie.mp4")
+        try Data(repeating: 1, count: 2048).write(to: f)
+        let before = lib.storage.total
+        let played = lib.linkFiles([f])
+        XCTAssertEqual(played.count, 1)
+        XCTAssertEqual(lib.linkFiles([f]).count, 1) // linking twice doesn't duplicate
+        XCTAssertEqual(lib.linkedFileEntries.filter { $0.name == "linked movie.mp4" }.count, 1)
+        waitRefresh()
+        let found = lib.allItems.filter { $0.fileName == "linked movie.mp4" }
+        XCTAssertEqual(found.count, 1)
+        XCTAssertEqual(found.first?.source, .linked)
+        XCTAssertEqual(lib.storage.total, before, "linking must not use app storage")
+        // removing it from the library keeps the original
+        lib.delete([found[0].url])
+        XCTAssertTrue(FileManager.default.fileExists(atPath: f.path))
+        XCTAssertTrue(lib.linkedFileEntries.filter { $0.name == "linked movie.mp4" }.isEmpty)
+    }
+
+    func testLinkedFolderScannedRecursively() throws {
+        let lib = LibraryStore.shared
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("UTFolder-\(UUID().uuidString)", isDirectory: true)
+        let deep = root.appendingPathComponent("Season 1/Extras", isDirectory: true)
+        try FileManager.default.createDirectory(at: deep, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try Data([1]).write(to: root.appendingPathComponent("top.mkv"))
+        try Data([1]).write(to: deep.appendingPathComponent("deep.mp4"))
+        lib.addLinkedFolder(root)
+        waitRefresh()
+        let names = Set(lib.allItems.filter { $0.source == .linked }.map(\.fileName))
+        XCTAssertTrue(names.isSuperset(of: ["top.mkv", "deep.mp4"]))
+        if let lf = lib.linkedFolderEntries.first(where: { $0.name == root.lastPathComponent }) { lib.removeLinked(lf) }
+    }
+
+    func testStorageCountsImportedCopiesSeparately() throws {
+        let lib = LibraryStore.shared
+        let f = Paths.imported.appendingPathComponent("UT-copy-\(UUID().uuidString).mp4")
+        try Data(repeating: 0, count: 5000).write(to: f)
+        defer { try? FileManager.default.removeItem(at: f) }
+        lib.refresh(); waitRefresh()
+        let withCopy = lib.storage
+        XCTAssertGreaterThanOrEqual(withCopy.imported, 5000)
+        XCTAssertGreaterThanOrEqual(withCopy.importedCount, 1)
+        XCTAssertEqual(lib.allItems.first { $0.url.lastPathComponent == f.lastPathComponent }?.source, .app)
+        try FileManager.default.removeItem(at: f)
+        lib.refresh(); waitRefresh()
+        XCTAssertEqual(lib.storage.imported, withCopy.imported - 5000)
+    }
+}
