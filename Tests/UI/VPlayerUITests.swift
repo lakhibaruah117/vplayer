@@ -311,6 +311,78 @@ final class VPlayerUITests: XCTestCase {
         app.buttons["playerCloseBottom"].tap()
     }
 
+    // MARK: Controls auto-hide (YouTube-style), one control set in fullscreen
+    private func waitGone(_ e: XCUIElement, _ t: TimeInterval) -> Bool {
+        let exp = XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == false"), object: e)
+        return XCTWaiter().wait(for: [exp], timeout: t) == .completed
+    }
+    private func tapBareVideo(fullscreen: Bool) {
+        app.windows.firstMatch.coordinate(withNormalizedOffset: fullscreen ? CGVector(dx: 0.3, dy: 0.35) : CGVector(dx: 0.12, dy: 0.2)).tap()
+    }
+
+    func testControlsAutoHideAndSingleControlSetInFullscreen() {
+        app.terminate()
+        app.launchArguments = ["-uitest", "-reset", "-bgSeed", "-autohide"]
+        app.launch()
+        tab("Library")
+        let folder = app.buttons["folder_BGTest"]
+        XCTAssertTrue(folder.waitForExistence(timeout: 10))
+        folder.tap()
+        let cell = app.buttons["media_bgtest.mp4"]
+        XCTAssertTrue(cell.waitForExistence(timeout: 10))
+        cell.tap()
+        XCTAssertTrue(app.buttons["bottomPlayPause"].waitForExistence(timeout: 10), "player did not open")
+        let overlayPlay = app.buttons["playerPlayPause"]
+        // Portrait: controls fade on their own while playing
+        XCTAssertTrue(waitGone(overlayPlay, 8), "portrait controls did not auto-hide while playing")
+        tapBareVideo(fullscreen: false)
+        XCTAssertTrue(overlayPlay.waitForExistence(timeout: 3), "tap did not bring the controls back")
+        overlayPlay.tap() // pause
+        XCTAssertTrue(waitGone(overlayPlay, 8), "controls must also hide while paused")
+        tapBareVideo(fullscreen: false)
+        XCTAssertTrue(overlayPlay.waitForExistence(timeout: 3))
+        overlayPlay.tap() // play again
+        // Fullscreen
+        let fs = app.buttons["fullscreenButton"]
+        if !fs.exists { tapBareVideo(fullscreen: false) }
+        XCTAssertTrue(fs.waitForExistence(timeout: 3))
+        fs.tap()
+        sleep(2)
+        if !overlayPlay.exists { tapBareVideo(fullscreen: true) }
+        XCTAssertTrue(overlayPlay.waitForExistence(timeout: 3), "no controls in fullscreen")
+        XCTAssertFalse(app.buttons["bottomPlayPause"].exists, "duplicate bottom control row in fullscreen")
+        XCTAssertEqual(app.buttons.matching(identifier: "playerPlayPause").count, 1, "more than one play button")
+        XCTAssertTrue(app.buttons["centerPrev"].exists && app.buttons["centerNext"].exists, "prev/next missing")
+        XCTAssertTrue(app.buttons["pipButton"].exists, "PiP button missing from the top bar")
+        shot("20_fullscreen_controls")
+        XCTAssertTrue(waitGone(overlayPlay, 8), "fullscreen controls did not auto-hide")
+        shot("21_fullscreen_controls_hidden")
+        tapBareVideo(fullscreen: true)
+        XCTAssertTrue(overlayPlay.waitForExistence(timeout: 3), "tap did not show fullscreen controls")
+        overlayPlay.tap() // pause in fullscreen
+        XCTAssertTrue(waitGone(overlayPlay, 8), "fullscreen controls must hide while paused")
+        XCUIDevice.shared.orientation = .portrait
+    }
+
+    func testVLCRendersThroughPiPLayer() {
+        app.terminate()
+        app.launchArguments = ["-uitest", "-reset", "-bgSeed"]
+        app.launch()
+        tab("Library")
+        let folder = app.buttons["folder_BGTest"]
+        XCTAssertTrue(folder.waitForExistence(timeout: 10))
+        folder.tap()
+        app.buttons["media_bgtest.mkv"].tap()
+        XCTAssertTrue(app.buttons["bottomPlayPause"].waitForExistence(timeout: 10))
+        sleep(5)
+        let d = readDiag()
+        shot("22_vlc_pip_layer")
+        XCTAssertEqual(diagValue(d, "render"), "sb", "VLC is not using the PiP-capable layer: \(d)")
+        XCTAssertEqual(diagValue(d, "video"), "ok", d)
+        XCTAssertTrue(app.buttons["pipButton"].exists, "PiP button missing in portrait top bar")
+        app.buttons["playerCloseBottom"].tap()
+    }
+
     func testBackgroundForegroundVideoAVPlayer() { backgroundRoundTrip(file: "bgtest.mp4", engine: "av") }
     func testBackgroundForegroundVideoVLC() { backgroundRoundTrip(file: "bgtest.mkv", engine: "vlc") }
 }

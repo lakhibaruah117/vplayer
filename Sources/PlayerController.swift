@@ -31,10 +31,20 @@ struct PlaybackRequest: Identifiable {
 final class PlayerContainerView: UIView {
     let vlcView = UIView()
     let avLayer = AVPlayerLayer()
+    /// VLC frames handed over by the frame sink (inline video + the Picture in Picture source for VLC).
+    let sbLayer = AVSampleBufferDisplayLayer()
     var videoSize: CGSize = .zero { didSet { setNeedsLayout() } }
     var aspect: AspectMode = .fit { didSet { setNeedsLayout() } }
     var zoom: CGFloat = 1 { didSet { setNeedsLayout() } }
-    var usingAV = false { didSet { vlcView.isHidden = usingAV; avLayer.isHidden = !usingAV; setNeedsLayout() } }
+    var usingAV = false { didSet { updateVisibility() } }
+    /// VLC renders through `sbLayer` instead of its own view.
+    var usingSampleBuffer = false { didSet { updateVisibility() } }
+    private func updateVisibility() {
+        avLayer.isHidden = !usingAV
+        sbLayer.isHidden = usingAV || !usingSampleBuffer
+        vlcView.isHidden = usingAV || usingSampleBuffer
+        setNeedsLayout()
+    }
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -45,6 +55,10 @@ final class PlayerContainerView: UIView {
         addSubview(vlcView)
         layer.addSublayer(avLayer)
         avLayer.videoGravity = .resizeAspect
+        layer.addSublayer(sbLayer)
+        sbLayer.videoGravity = .resizeAspect
+        sbLayer.backgroundColor = UIColor.black.cgColor
+        sbLayer.isHidden = true
     }
     required init?(coder: NSCoder) { fatalError() }
 
@@ -74,6 +88,8 @@ final class PlayerContainerView: UIView {
         let zr = CGRect(x: rect.midX - rect.width * z / 2, y: rect.midY - rect.height * z / 2, width: rect.width * z, height: rect.height * z)
         avLayer.videoGravity = videoSize == .zero ? .resizeAspect : .resize
         avLayer.frame = zr
+        sbLayer.videoGravity = videoSize == .zero ? .resizeAspect : .resize
+        sbLayer.frame = zr
         // VLC keeps aspect inside its drawable; the controller sets videoAspectRatio for forced modes.
         vlcView.frame = zr
         // VLC's own render view lives inside the drawable; keep it matching after every layout change
@@ -84,10 +100,10 @@ final class PlayerContainerView: UIView {
 
 final class PlayerController: NSObject, ObservableObject {
     // Published state
-    @Published var isPlaying = false
+    @Published var isPlaying = false { didSet { if oldValue != isPlaying { pipPlaybackStateChanged() } } }
     @Published var isBuffering = true
     @Published var position: Double = 0
-    @Published var duration: Double = 0
+    @Published var duration: Double = 0 { didSet { if oldValue != duration { pipPlaybackStateChanged() } } }
     @Published var rate: Float = 1
     @Published var title: String = ""
     @Published var engine: EngineKind = .vlc
@@ -120,7 +136,18 @@ final class PlayerController: NSObject, ObservableObject {
     private var avTimeObs: Any?
     private var avKVO: [NSKeyValueObservation] = []
     private var avOutput: AVPlayerItemVideoOutput?
-    private var pip: AVPictureInPictureController?
+    /// AVPlayer Picture in Picture (built from the on-screen AVPlayerLayer, kept alive here).
+    private(set) var pip: AVPictureInPictureController?
+    /// VLC Picture in Picture: sample-buffer content source fed by `frameSink`. Lives as long as the player screen.
+    private(set) var vlcPiP: AVPictureInPictureController?
+    private var vlcPiPObs: NSKeyValueObservation?
+    private(set) var frameSink: VLCFrameSink?
+    /// The current VLC player renders through the sample-buffer layer (PiP capable) instead of its own view.
+    private(set) var vlcUsesSampleBuffer = false
+    /// Files whose VLC frames never reached the sample-buffer layer: played with VLC's own view instead.
+    private static var sampleBufferFailed = Set<URL>()
+    /// The PiP controller for the engine in use.
+    var activePiP: AVPictureInPictureController? { engine == .av ? pip : (vlcUsesSampleBuffer ? vlcPiP : nil) }
     private var externalCues: [SubtitleCue] = []
     private var externalSubURLForVLC: URL?
     private var request: PlaybackRequest
@@ -242,13 +269,73 @@ final class PlayerController: NSObject, ObservableObject {
         let opts = ["--sub-text-scale=\(settings.subtitleScale)", "--freetype-color=\(colorInt)", "--freetype-outline-thickness=4"]
         let p = VLCMediaPlayer(options: opts)
         p.delegate = self
-        p.drawable = container.vlcView
+        // Picture in Picture for VLC: route decoded frames into the sample-buffer layer (see VLCPiP.swift).
+        var sb = false
+        if settings.vlcPiP && VLCVideoCallbacks.available && !Self.sampleBufferFailed.contains(url) {
+            sb = VLCVideoCallbacks.attach(p, to: ensureFrameSink())
+        }
+        vlcUsesSampleBuffer = sb
+        container.usingSampleBuffer = sb
+        if sb {
+            frameSink?.flush(removeImage: true)
+            ensureVLCPiP()
+        } else {
+            p.drawable = container.vlcView
+        }
+        vlcPiP?.canStartPictureInPictureAutomaticallyFromInline = sb && settings.autoPiP
+        pipPossible = sb && (vlcPiP?.isPictureInPicturePossible ?? false)
         let media = VLCMedia(url: url)
         media.addOption(":network-caching=1500")
         p.media = media
         vlc = p
         p.play()
         p.rate = rate
+        if sb { watchSampleBufferFrames(p, url: url) }
+    }
+
+    private func ensureFrameSink() -> VLCFrameSink {
+        if let s = frameSink { return s }
+        let s = VLCFrameSink(layer: container.sbLayer)
+        s.onFormat = { [weak self] size in
+            guard let self, self.vlcUsesSampleBuffer, size.width > 0 else { return }
+            self.container.videoSize = size
+        }
+        frameSink = s
+        return s
+    }
+
+    private func ensureVLCPiP() {
+        guard vlcPiP == nil, AVPictureInPictureController.isPictureInPictureSupported() else { return }
+        let src = AVPictureInPictureController.ContentSource(sampleBufferDisplayLayer: container.sbLayer, playbackDelegate: self)
+        let c = AVPictureInPictureController(contentSource: src)
+        c.delegate = self
+        c.requiresLinearPlayback = false
+        vlcPiP = c
+        vlcPiPObs = c.observe(\.isPictureInPicturePossible, options: [.initial, .new]) { [weak self] c, _ in
+            DispatchQueue.main.async {
+                guard let self, self.engine == .vlc, self.vlcUsesSampleBuffer else { return }
+                self.pipPossible = c.isPictureInPicturePossible
+            }
+        }
+    }
+
+    /// If VLC is playing a video track but no frame reached the sample-buffer layer, fall back to VLC's own view
+    /// (normal playback, no PiP) for this file instead of leaving a black picture.
+    private func watchSampleBufferFrames(_ p: VLCMediaPlayer, url: URL) {
+        let token = loadToken
+        let start = frameSink?.framesDisplayed ?? 0
+        DispatchQueue.main.asyncAfter(deadline: .now() + 7) { [weak self] in
+            guard let self, self.loadToken == token, self.vlc === p, !self.closed, !self.inBackground, self.vlcUsesSampleBuffer else { return }
+            guard p.isPlaying, p.currentVideoTrackIndex != -1, p.hasVideoOut, (self.frameSink?.framesDisplayed ?? 0) == start else { return }
+            Self.sampleBufferFailed.insert(url)
+            self.showToast("Picture in Picture isn't available for this video")
+            self.load(index: self.index, engineOverride: .vlc, keepPosition: true)
+        }
+    }
+
+    private func pipPlaybackStateChanged() {
+        guard engine == .vlc, vlcUsesSampleBuffer, let c = vlcPiP else { return }
+        if Thread.isMainThread { c.invalidatePlaybackState() } else { DispatchQueue.main.async { c.invalidatePlaybackState() } }
     }
 
     /// Photos library video: played straight from PhotoKit (no copy). iCloud-only videos are
@@ -293,6 +380,9 @@ final class PlayerController: NSObject, ObservableObject {
 
     private func loadAV(asset: AVAsset) {
         container.usingAV = true
+        vlcUsesSampleBuffer = false
+        vlcPiP?.canStartPictureInPictureAutomaticallyFromInline = false
+        if let v = vlcPiP, v.isPictureInPictureActive { v.stopPictureInPicture() }
         let item = AVPlayerItem(asset: asset)
         let out = AVPlayerItemVideoOutput(pixelBufferAttributes: [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA])
         item.add(out)
@@ -397,7 +487,10 @@ final class PlayerController: NSObject, ObservableObject {
         if let item = av?.currentItem { NotificationCenter.default.removeObserver(self, name: .AVPlayerItemDidPlayToEndTime, object: item) }
         av?.pause(); av = nil
         container.avLayer.player = nil
-        pip?.delegate = nil; pip = nil; pipPossible = false; pipActive = false; pipStarting = false
+        pip?.delegate = nil; pip = nil; pipPossible = false
+        // The VLC PiP window (if open) stays up across playlist items; the AVPlayer one went with its player.
+        pipActive = vlcPiP?.isPictureInPictureActive ?? false
+        if !pipActive { pipStarting = false }
         avOutput = nil
         vlcHiddenTrack = nil; avDetachedForBackground = false; avFramesSeen = 0
     }
@@ -410,6 +503,10 @@ final class PlayerController: NSObject, ObservableObject {
         sleepTimer?.invalidate()
         diagTimer?.invalidate(); diagTimer = nil
         teardownEngines()
+        if let v = vlcPiP, v.isPictureInPictureActive { v.stopPictureInPicture() }
+        vlcPiPObs?.invalidate(); vlcPiPObs = nil
+        vlcPiP?.delegate = nil; vlcPiP = nil
+        frameSink?.shutdown()
         if let p = aspectPtr { free(p); aspectPtr = nil }
         if let p = cropPtr { free(p); cropPtr = nil }
         MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
@@ -454,6 +551,7 @@ final class PlayerController: NSObject, ObservableObject {
         }
         position = target
         updateNowPlaying()
+        pipPlaybackStateChanged()
     }
     func skip(_ s: Double) { seek(to: position + s) }
     func setRate(_ r: Float) {
@@ -565,6 +663,8 @@ final class PlayerController: NSObject, ObservableObject {
         guard let v = vlc else { return }
         if let p = aspectPtr { v.videoAspectRatio = nil; free(p); aspectPtr = nil }
         if let p = cropPtr { v.videoCropGeometry = nil; free(p); cropPtr = nil }
+        // Sample-buffer rendering: the container sizes the layer for every aspect mode itself.
+        if vlcUsesSampleBuffer { return }
         let b = container.bounds.size
         switch aspect {
         case .fit: break
@@ -580,7 +680,7 @@ final class PlayerController: NSObject, ObservableObject {
         container.setNeedsLayout(); container.layoutIfNeeded()
         if aspect == .fill || aspect == .stretch { applyVLCAspect() }
         // VLC only redraws on a new frame: when paused, re-show the current frame at the new size.
-        if engine == .vlc, let v = vlc, !isPlaying, v.state == .paused, v.isSeekable {
+        if engine == .vlc, !vlcUsesSampleBuffer, let v = vlc, !isPlaying, v.state == .paused, v.isSeekable {
             let t = v.time
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in
                 guard let self, self.vlc === v, !self.isPlaying else { return }
@@ -619,6 +719,8 @@ final class PlayerController: NSObject, ObservableObject {
                 gen.requestedTimeToleranceBefore = .zero; gen.requestedTimeToleranceAfter = .zero
                 if let cg = try? gen.copyCGImage(at: t, actualTime: nil) { save(UIImage(cgImage: cg)) }
             }
+        } else if vlcUsesSampleBuffer, let img = frameSink?.snapshot() {
+            save(img)
         } else if let v = vlc {
             let path = NSTemporaryDirectory() + "snap-\(UUID().uuidString).png"
             v.saveVideoSnapshot(at: path, withWidth: 0, andHeight: 0)
@@ -635,20 +737,30 @@ final class PlayerController: NSObject, ObservableObject {
         let c = AVPictureInPictureController(playerLayer: container.avLayer)
         c?.delegate = self
         c?.canStartPictureInPictureAutomaticallyFromInline = settings.autoPiP
+        c?.requiresLinearPlayback = false
         pip = c
         if let c { avKVO.append(c.observe(\.isPictureInPicturePossible, options: [.initial, .new]) { [weak self] c, _ in
             DispatchQueue.main.async { self?.pipPossible = c.isPictureInPicturePossible }
         }) }
     }
     func togglePiP() {
-        if engine != .av {
-            showToast("Switching to AVPlayer for Picture in Picture")
-            load(index: index, engineOverride: .av, keepPosition: true)
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { self.pip?.startPictureInPicture() }
+        if engine == .vlc && !vlcUsesSampleBuffer {
+            // VLC is drawing into its own view (PiP rendering off or not supported for this file).
+            if let u = currentURL, MediaFormats.avNative.contains(u.pathExtension.lowercased()) {
+                showToast("Switching to AVPlayer for Picture in Picture")
+                load(index: index, engineOverride: .av, keepPosition: true)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { self.pip?.startPictureInPicture() }
+            } else if !settings.vlcPiP {
+                showToast("Turn on \"Picture in Picture for MKV (VLC)\" in Settings")
+            } else {
+                showToast("Picture in Picture isn't available for this video")
+            }
             return
         }
-        guard let p = pip else { showToast("PiP not available"); return }
-        p.isPictureInPictureActive ? p.stopPictureInPicture() : p.startPictureInPicture()
+        guard let p = activePiP else { showToast("Picture in Picture isn't supported here"); return }
+        if p.isPictureInPictureActive { p.stopPictureInPicture(); return }
+        guard p.isPictureInPicturePossible else { showToast("Picture in Picture isn't ready yet. Try again in a moment."); return }
+        p.startPictureInPicture()
     }
 
     // MARK: Background / foreground
@@ -661,14 +773,37 @@ final class PlayerController: NSObject, ObservableObject {
     @objc private func didEnterBackground() {
         if Thread.isMainThread { enterBackground() } else { DispatchQueue.main.async { [weak self] in self?.enterBackground() } }
     }
+    private var pipOn: Bool { pipActive || pipStarting || (activePiP?.isPictureInPictureActive ?? false) }
+
     private func enterBackground() {
         guard !closed, !inBackground else { return }
         inBackground = true
-        restoreToken = UUID()
+        let token = UUID()
+        restoreToken = token
         saveProgress()
-        let pipOn = pipActive || pipStarting || (pip?.isPictureInPictureActive ?? false)
-        if !settings.backgroundAudio { if !pipOn { pause() }; return }
-        if engine == .av, !pipOn, av != nil { container.avLayer.player = nil; avDetachedForBackground = true }
+        if pipOn { return } // the floating window keeps the picture
+        // Auto Picture in Picture may still be starting (iOS can report it just after the app went to the
+        // background). Give it a moment before parking the video for audio-only background play.
+        let wasPlaying = isPlaying
+        if let p = activePiP, wasPlaying, p.canStartPictureInPictureAutomaticallyFromInline, p.isPictureInPicturePossible {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+                guard let self, !self.closed, self.inBackground, self.restoreToken == token, !self.pipOn else { return }
+                self.parkVideoForBackground(resume: wasPlaying)
+            }
+        } else {
+            parkVideoForBackground(resume: false)
+        }
+    }
+
+    /// No picture is visible (background without PiP): keep audio only, or pause if background audio is off.
+    private func parkVideoForBackground(resume: Bool) {
+        guard !closed else { return }
+        if !settings.backgroundAudio { pause(); return }
+        if engine == .av, let p = av {
+            container.avLayer.player = nil; avDetachedForBackground = true
+            // iOS pauses a player whose video was on screen when the app left; carry on as audio.
+            if resume && p.timeControlStatus == .paused { p.playImmediately(atRate: rate) }
+        }
         if engine == .vlc, let v = vlc, vlcHiddenTrack == nil {
             let cur = v.currentVideoTrackIndex
             if cur != -1 { vlcHiddenTrack = cur; v.currentVideoTrackIndex = -1 }
@@ -682,7 +817,7 @@ final class PlayerController: NSObject, ObservableObject {
             guard let self, !self.closed else { return }
             self.restoreVideoAfterBackground()
             // Back in the app: bring a floating PiP video back inline (like YouTube), otherwise the inline area stays black.
-            if self.engine == .av, let p = self.pip, p.isPictureInPictureActive, UIApplication.shared.applicationState == .active {
+            if let p = self.activePiP, p.isPictureInPictureActive, UIApplication.shared.applicationState == .active {
                 p.stopPictureInPicture()
             }
         }
@@ -725,9 +860,12 @@ final class PlayerController: NSObject, ObservableObject {
 
     private func restoreVLCVideo(token: UUID) {
         guard let v = vlc else { vlcHiddenTrack = nil; return }
+        let sb = vlcUsesSampleBuffer
         container.usingAV = false
+        container.usingSampleBuffer = sb
         container.setNeedsLayout(); container.layoutIfNeeded()
-        if (v.drawable as? UIView) !== container.vlcView { v.drawable = container.vlcView }
+        if sb { frameSink?.recoverIfNeeded() }
+        else if (v.drawable as? UIView) !== container.vlcView { v.drawable = container.vlcView }
         let tracks = ((v.videoTrackIndexes as? [NSNumber]) ?? []).map { $0.int32Value }.filter { $0 != -1 }
         let wanted: Int32? = vlcHiddenTrack ?? (v.currentVideoTrackIndex == -1 ? tracks.first : nil)
         vlcHiddenTrack = nil
@@ -738,7 +876,7 @@ final class PlayerController: NSObject, ObservableObject {
             guard let self, self.restoreToken == token, self.vlc === v, !self.inBackground else { return }
             guard !tracks.isEmpty, !v.hasVideoOut, v.state == .playing || v.state == .paused || v.state == .buffering else { return }
             let t = wanted ?? tracks[0]
-            if (v.drawable as? UIView) !== self.container.vlcView { v.drawable = self.container.vlcView }
+            if !sb, (v.drawable as? UIView) !== self.container.vlcView { v.drawable = self.container.vlcView }
             v.currentVideoTrackIndex = -1
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
                 guard self.restoreToken == token, self.vlc === v else { return }
@@ -774,10 +912,11 @@ final class PlayerController: NSObject, ObservableObject {
             let ok = attached && container.avLayer.isReadyForDisplay && !container.avLayer.isHidden
             videoDiag = "engine=av;app=\(state);video=\(ok ? "ok" : "off");frames=\(avFramesSeen);pos=\(Int(position * 10))"
         } else if let v = vlc {
-            let drawableOK = (v.drawable as? UIView) === container.vlcView
-            let ok = v.hasVideoOut && drawableOK && v.currentVideoTrackIndex != -1
-            let frames = Int(v.media?.statistics.displayedPictures ?? 0)
-            videoDiag = "engine=vlc;app=\(state);video=\(ok ? "ok" : "off");frames=\(frames);pos=\(Int(position * 10))"
+            let sb = vlcUsesSampleBuffer
+            let drawableOK = sb || (v.drawable as? UIView) === container.vlcView
+            let frames = sb ? (frameSink?.framesDisplayed ?? 0) : Int(v.media?.statistics.displayedPictures ?? 0)
+            let ok = v.hasVideoOut && drawableOK && v.currentVideoTrackIndex != -1 && (!sb || frames > 0)
+            videoDiag = "engine=vlc;render=\(sb ? "sb" : "view");app=\(state);video=\(ok ? "ok" : "off");frames=\(frames);pos=\(Int(position * 10));pip=\(pipPossible ? 1 : 0)"
         } else { videoDiag = "engine=none" }
     }
 
@@ -879,21 +1018,57 @@ extension PlayerController: VLCMediaPlayerDelegate {
 
 // MARK: PiP delegate
 extension PlayerController: AVPictureInPictureControllerDelegate {
-    func pictureInPictureControllerWillStartPictureInPicture(_ c: AVPictureInPictureController) { pipStarting = true }
+    func pictureInPictureControllerWillStartPictureInPicture(_ c: AVPictureInPictureController) {
+        pipStarting = true
+        // VLC: if the video was already parked for the background, switch it back on for the floating window.
+        if c === vlcPiP, let v = vlc, let t = vlcHiddenTrack {
+            vlcHiddenTrack = nil
+            v.currentVideoTrackIndex = t
+        }
+        if c === pip, let p = av, container.avLayer.player !== p { container.avLayer.player = p; avDetachedForBackground = false }
+    }
     func pictureInPictureControllerDidStartPictureInPicture(_ c: AVPictureInPictureController) { pipStarting = false; pipActive = true }
     func pictureInPictureController(_ c: AVPictureInPictureController, failedToStartPictureInPictureWithError error: Error) {
         pipStarting = false; pipActive = false
-        // Auto-PiP failed while leaving the app: fall back to background audio (detach) as usual.
-        if inBackground, settings.backgroundAudio, engine == .av, av != nil { container.avLayer.player = nil; avDetachedForBackground = true }
+        print("PiP failed to start:", error)
+        // Auto-PiP failed while leaving the app: fall back to background audio as usual.
+        if inBackground { parkVideoForBackground(resume: isPlaying) }
+        else { showToast("Picture in Picture could not start") }
     }
     func pictureInPictureControllerDidStopPictureInPicture(_ c: AVPictureInPictureController) {
         pipStarting = false; pipActive = false
         if inBackground {
             // PiP closed while the app is away: keep audio going like a normal background play.
-            if settings.backgroundAudio, engine == .av, av != nil { container.avLayer.player = nil; avDetachedForBackground = true }
+            parkVideoForBackground(resume: false)
         } else {
             restoreVideoAfterBackground(force: true)
         }
     }
     func pictureInPictureController(_ c: AVPictureInPictureController, restoreUserInterfaceForPictureInPictureStopWithCompletionHandler completionHandler: @escaping (Bool) -> Void) { completionHandler(true) }
+}
+
+// MARK: VLC Picture in Picture playback controls (sample-buffer content source)
+extension PlayerController: AVPictureInPictureSampleBufferPlaybackDelegate {
+    func pictureInPictureController(_ c: AVPictureInPictureController, setPlaying playing: Bool) {
+        playing ? play() : pause()
+    }
+    func pictureInPictureControllerTimeRangeForPlayback(_ c: AVPictureInPictureController) -> CMTimeRange {
+        Self.pipTimeRange(position: position, duration: duration)
+    }
+    func pictureInPictureControllerIsPlaybackPaused(_ c: AVPictureInPictureController) -> Bool { !isPlaying }
+    func pictureInPictureController(_ c: AVPictureInPictureController, didTransitionToRenderSize newRenderSize: CMVideoDimensions) {}
+    func pictureInPictureController(_ c: AVPictureInPictureController, skipByInterval skipInterval: CMTime, completion completionHandler: @escaping () -> Void) {
+        let s = CMTimeGetSeconds(skipInterval)
+        if s.isFinite { skip(s) }
+        completionHandler()
+    }
+    func pictureInPictureControllerShouldProhibitBackgroundAudioPlayback(_ c: AVPictureInPictureController) -> Bool { false }
+
+    /// The sample-buffer layer has no timebase (frames are shown immediately), so the range is in host time:
+    /// it started `position` seconds ago and lasts `duration`. Unknown length (streams) = open-ended.
+    static func pipTimeRange(position: Double, duration: Double, now: CMTime = CMClockGetTime(CMClockGetHostTimeClock())) -> CMTimeRange {
+        guard duration > 0, duration.isFinite else { return CMTimeRange(start: .negativeInfinity, duration: .positiveInfinity) }
+        let start = CMTimeSubtract(now, CMTime(seconds: max(0, position), preferredTimescale: 1000))
+        return CMTimeRange(start: start, duration: CMTime(seconds: duration, preferredTimescale: 1000))
+    }
 }

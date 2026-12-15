@@ -343,7 +343,8 @@ struct SettingsView: View {
                     Toggle("Resume where I left off", isOn: $s.resume)
                     Toggle("Auto-play next video", isOn: $s.autoNext)
                     Toggle("Keep playing audio in background", isOn: $s.backgroundAudio)
-                    Toggle("Auto Picture in Picture when leaving app", isOn: $s.autoPiP)
+                    Toggle("Auto Picture in Picture when leaving app", isOn: $s.autoPiP).accessibilityIdentifier("autoPiPToggle")
+                    Toggle("Picture in Picture for MKV (VLC)", isOn: $s.vlcPiP).accessibilityIdentifier("vlcPiPToggle")
                     Toggle("Use AVPlayer for MP4/MOV (enables PiP)", isOn: $s.preferAVForNative)
                 }
                 Section {

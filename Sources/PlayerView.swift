@@ -230,9 +230,9 @@ struct PlayerView: View {
     @Binding var minimized: Bool
     var onClose: () -> Void
 
-    @State private var showControls = TestSupport.isUITest
+    /// Controls visibility: fades out 3 s after the last interaction (playing or paused), tap toggles.
+    @StateObject private var overlay: OverlayAutoHide
     @State private var locked = false
-    @State private var hideWork: DispatchWorkItem?
     @State private var hud: String?
     @State private var hudIcon = "sun.max.fill"
     @State private var hudLevel: Double?
@@ -256,25 +256,32 @@ struct PlayerView: View {
 
     init(request: PlaybackRequest, minimized: Binding<Bool>, onClose: @escaping () -> Void) {
         _c = StateObject(wrappedValue: PlayerController(request: request))
+        // UI tests keep the controls up (they tap them) unless a test checks the auto-hide itself.
+        let autoHide = !TestSupport.isUITest || ProcessInfo.processInfo.arguments.contains("-autohide")
+        _overlay = StateObject(wrappedValue: OverlayAutoHide(visible: true, delay: 3, autoHideEnabled: autoHide))
         _minimized = minimized
         self.onClose = onClose
     }
 
     var step: Double { Double(settings.seekStep) }
+    private var anySheetOpen: Bool { showTracks || showQueue || showSettings || showSubImporter || addRequest != nil }
 
     var body: some View {
         GeometryReader { geo in
             let landscape = geo.size.width > geo.size.height
+            let fullscreen = !minimized && (landscape || portraitFullscreen)
             Group {
                 if minimized { miniBar }
-                else if landscape || portraitFullscreen { videoBox(embedded: false).ignoresSafeArea().background(Color.black.ignoresSafeArea()) }
+                else if fullscreen { videoBox(embedded: false).ignoresSafeArea().background(Color.black.ignoresSafeArea()) }
                 else { portraitLayout(geo) }
             }
+            // Fullscreen with the controls faded out: no status bar, home indicator auto-hides (YouTube-style).
+            .statusBarHidden(fullscreen && (!overlay.visible || landscape))
+            .persistentSystemOverlays(fullscreen && !overlay.visible ? .hidden : .automatic)
         }
-        .statusBarHidden(!minimized && Orientation.isLandscape)
-        .persistentSystemOverlays(minimized ? .automatic : .hidden)
         .preferredColorScheme(.dark)
-        .onAppear { c.start(); scrub.setURL(c.currentURL); scheduleHide(); UIApplication.shared.isIdleTimerDisabled = true }
+        .onChange(of: anySheetOpen) { _, open in overlay.setHold("sheet", open) }
+        .onAppear { c.start(); scrub.setURL(c.currentURL); overlay.show(); UIApplication.shared.isIdleTimerDisabled = true }
         .onDisappear { c.close(); UIApplication.shared.isIdleTimerDisabled = false; if Orientation.isLandscape { Orientation.set(landscape: false) } else { Orientation.unlock() } }
         .onChange(of: c.index) { _, _ in scrub.setURL(c.currentURL) }
         .onChange(of: minimized) { _, m in if m { portraitFullscreen = false; if Orientation.isLandscape { Orientation.set(landscape: false) } } }
@@ -420,7 +427,7 @@ struct PlayerView: View {
                         .foregroundColor(Color(hex: settings.subtitleColorHex))
                         .multilineTextAlignment(.center)
                         .shadow(color: .black, radius: 2).shadow(color: .black, radius: 2)
-                        .padding(.horizontal, 24).padding(.bottom, showControls ? (embedded ? 40 : 130) : 20)
+                        .padding(.horizontal, 24).padding(.bottom, overlay.visible ? (embedded ? 40 : 130) : 20)
                 }.allowsHitTesting(false)
             }
             GestureLayer(embedded: embedded, enabled: !locked, onTap: toggleControls, onDoubleTap: doubleTap, onLongPress: longPress,
@@ -436,7 +443,7 @@ struct PlayerView: View {
                         .background(.black.opacity(0.6), in: Capsule()).padding(.top, 14); Spacer() }.allowsHitTesting(false)
             }
             if locked { lockedOverlay }
-            else if showControls { controlsOverlay(embedded: embedded).transition(.opacity) }
+            else if overlay.visible { controlsOverlay(embedded: embedded).transition(.opacity) }
 
             if let t = c.toast {
                 VStack { Text(t).font(.subheadline.weight(.medium)).padding(.horizontal, 14).padding(.vertical, 8)
@@ -444,6 +451,7 @@ struct PlayerView: View {
                     .allowsHitTesting(false).accessibilityIdentifier("playerToast")
             }
         }
+        .animation(.easeInOut(duration: 0.25), value: overlay.visible)
         .clipped()
     }
 
@@ -482,7 +490,7 @@ struct PlayerView: View {
             if !embedded {
                 HStack {
                     VStack(spacing: 16) {
-                        sideButton("lock.open.fill", id: "lockButton") { withAnimation { locked = true; showControls = false } }
+                        sideButton("lock.open.fill", id: "lockButton") { locked = true; overlay.hide() }
                     }.padding(.leading, 14)
                     Spacer()
                     VStack(spacing: 16) {
@@ -511,19 +519,23 @@ struct PlayerView: View {
             Button { showTracks = true; kick() } label: { Image(systemName: "captions.bubble") }.accessibilityIdentifier("tracksButton")
             Menu {
                 ForEach([0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0], id: \.self) { r in
-                    Button { c.setRate(Float(r)) } label: { Label(rateText(r), systemImage: abs(Double(c.rate) - r) < 0.01 ? "checkmark" : "") }
+                    Button { c.setRate(Float(r)); menuClosed() } label: { Label(rateText(r), systemImage: abs(Double(c.rate) - r) < 0.01 ? "checkmark" : "") }
                 }
             } label: { Text(rateText(Double(c.rate))).font(.subheadline.weight(.bold)).frame(minWidth: 34) }
+                .simultaneousGesture(TapGesture().onEnded { menuOpened() })
                 .accessibilityIdentifier("speedMenu")
             AirPlayButton().frame(width: 28, height: 28)
+                .simultaneousGesture(TapGesture().onEnded { menuOpened() })
             if !embedded {
                 Menu {
                     ForEach(AspectMode.allCases) { m in
-                        Button { c.aspect = m; c.zoom = 1; pinchBase = 1 } label: { Label(m.rawValue, systemImage: c.aspect == m ? "checkmark" : "") }
+                        Button { c.aspect = m; c.zoom = 1; pinchBase = 1; menuClosed() } label: { Label(m.rawValue, systemImage: c.aspect == m ? "checkmark" : "") }
                     }
-                } label: { Image(systemName: "aspectratio") }.accessibilityIdentifier("aspectMenu")
-                Button { c.togglePiP(); kick() } label: { Image(systemName: c.pipActive ? "pip.exit" : "pip.enter") }.accessibilityIdentifier("pipButton")
+                } label: { Image(systemName: "aspectratio") }
+                    .simultaneousGesture(TapGesture().onEnded { menuOpened() })
+                    .accessibilityIdentifier("aspectMenu")
             }
+            Button { c.togglePiP(); kick() } label: { Image(systemName: c.pipActive ? "pip.exit" : "pip.enter") }.accessibilityIdentifier("pipButton")
             Button { showSettings = true } label: { Image(systemName: "gearshape") }.accessibilityIdentifier("playerSettingsButton")
             if !embedded {
                 Button { onClose() } label: { Image(systemName: "xmark") }.accessibilityIdentifier("playerClose")
@@ -542,8 +554,8 @@ struct PlayerView: View {
                 Slider(value: Binding(get: { scrubbing ? scrubValue : (seekPreview ?? c.position) }, set: { scrubValue = $0; scrub.request($0) }),
                        in: 0...max(c.duration, 1),
                        onEditingChanged: { editing in
-                           if editing { scrubbing = true; scrubValue = c.position; hideWork?.cancel() }
-                           else { c.seek(to: scrubValue); scrubbing = false; scrub.reset(); scheduleHide() }
+                           if editing { scrubbing = true; scrubValue = c.position; overlay.setHold("scrub", true) }
+                           else { c.seek(to: scrubValue); scrubbing = false; scrub.reset(); overlay.setHold("scrub", false) }
                        })
                     .tint(.accentVP)
                     .accessibilityIdentifier("seekBar")
@@ -583,7 +595,7 @@ struct PlayerView: View {
     private var lockedOverlay: some View {
         VStack {
             Spacer()
-            Button { withAnimation { locked = false; showControls = true }; scheduleHide() } label: {
+            Button { locked = false; overlay.show() } label: {
                 Label("Tap to unlock", systemImage: "lock.fill").font(.subheadline.weight(.semibold)).padding(12).background(.ultraThinMaterial, in: Capsule())
             }.accessibilityIdentifier("unlockButton")
             .padding(.bottom, 30)
@@ -647,18 +659,12 @@ struct PlayerView: View {
     }
 
     // MARK: Gesture handlers
-    private func toggleControls() {
-        withAnimation(.easeInOut(duration: 0.2)) { showControls.toggle() }
-        if showControls { scheduleHide() }
-    }
-    private func kick() { scheduleHide() }
-    private func scheduleHide() {
-        hideWork?.cancel()
-        if TestSupport.isUITest { return } // keep controls visible for UI tests
-        let w = DispatchWorkItem { if !scrubbing && (c.isPlaying || !(Orientation.isLandscape || portraitFullscreen)) { withAnimation { showControls = false } } }
-        hideWork = w
-        DispatchQueue.main.asyncAfter(deadline: .now() + 3, execute: w)
-    }
+    private func toggleControls() { overlay.toggle() }
+    /// Any button press: keep the controls up for another 3 s.
+    private func kick() { overlay.poke() }
+    /// SwiftUI can't tell us reliably when a Menu closes without a choice, so the hold also expires on its own.
+    private func menuOpened() { overlay.setHold("menu", true, expiresAfter: 8) }
+    private func menuClosed() { overlay.setHold("menu", false) }
     private func flash(left: Bool) {
         withAnimation(.easeOut(duration: 0.15)) { tapFlash = left ? "back" : "fwd" }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.65) { withAnimation { tapFlash = nil } }
@@ -677,6 +683,7 @@ struct PlayerView: View {
         return k == .leftVertical ? leftIsVolume : !leftIsVolume
     }
     private func panBegan(_ k: GestureLayer.PanKind) {
+        if overlay.visible { overlay.setHold("pan", true) }
         switch k {
         case .horizontal: panStartValue = c.position; scrub.reset()
         case .leftVertical, .rightVertical:
@@ -716,6 +723,7 @@ struct PlayerView: View {
         }
         seekPreview = nil
         scrub.reset()
+        overlay.setHold("pan", false)
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { hud = nil; hudLevel = nil }
     }
     private func pinch(_ scale: CGFloat, _ ended: Bool) {

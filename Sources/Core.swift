@@ -345,7 +345,10 @@ final class AppSettings: ObservableObject {
     @AppStorage("set.sourceFilter") var sourceFilterRaw: String = SourceFilter.all.rawValue
     /// Default: right half = brightness, left half = volume. When true, swapped.
     @AppStorage("set.swapGestures") var swapGestureSides: Bool = false
-    @AppStorage("set.autoPiP") var autoPiP: Bool = true
+    /// New key (Dec 2026) so Auto PiP is ON for everyone again, whatever an older build saved.
+    @AppStorage("set.autoPiP.v2") var autoPiP: Bool = true
+    /// VLC (MKV etc.) renders through a PiP-capable layer so it can float when leaving the app.
+    @AppStorage("set.vlcPiP") var vlcPiP: Bool = true
     @AppStorage("set.desktopTerabox") var teraboxDesktopMode: Bool = false
     /// Show a video only once when it is both in Files and in Photos.
     @AppStorage("set.hideDuplicates") var hideDuplicates: Bool = false

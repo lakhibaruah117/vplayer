@@ -1,4 +1,6 @@
 import XCTest
+import AVKit
+import CoreMedia
 import UIKit
 import AVFoundation
 import MobileVLCKit
@@ -579,7 +581,137 @@ final class BatchFixTests: XCTestCase {
         NotificationCenter.default.post(name: UIApplication.willEnterForegroundNotification, object: nil)
         waitUntil(5) { v.currentVideoTrackIndex == before }
         XCTAssertEqual(v.currentVideoTrackIndex, before, "VLC video track not restored on foreground")
-        XCTAssertTrue((v.drawable as? UIView) === c.container.vlcView, "VLC drawable not the video view")
+        if c.vlcUsesSampleBuffer {
+            let f0 = c.frameSink?.framesDisplayed ?? 0
+            waitUntil(5) { (c.frameSink?.framesDisplayed ?? 0) > f0 }
+            XCTAssertGreaterThan(c.frameSink?.framesDisplayed ?? 0, f0, "no VLC frames reach the PiP layer after foreground")
+        } else {
+            XCTAssertTrue((v.drawable as? UIView) === c.container.vlcView, "VLC drawable not the video view")
+        }
+        c.close(); w.isHidden = true
+    }
+
+    // MARK: Controls auto-hide (YouTube-style)
+    func testOverlayHidesAfterDelayEvenWhenIdle() {
+        let o = OverlayAutoHide(visible: true, delay: 0.3)
+        XCTAssertTrue(o.visible)
+        waitUntil(0.15) { false }
+        XCTAssertTrue(o.visible, "hid too early")
+        waitUntil(1) { !o.visible }
+        XCTAssertFalse(o.visible, "controls did not auto-hide")
+    }
+    func testOverlayPokeRestartsCountdownAndTapToggles() {
+        let o = OverlayAutoHide(visible: true, delay: 0.4)
+        waitUntil(0.25) { false }
+        o.poke()
+        waitUntil(0.25) { false }
+        XCTAssertTrue(o.visible, "interaction must restart the 3 s countdown")
+        waitUntil(1) { !o.visible }
+        XCTAssertFalse(o.visible)
+        o.toggle()
+        XCTAssertTrue(o.visible, "tap shows controls")
+        o.toggle()
+        XCTAssertFalse(o.visible, "tap hides controls")
+        o.poke()
+        XCTAssertFalse(o.visible, "poke must not bring hidden controls back")
+    }
+    func testOverlayStaysWhileHeldAndHidesAfterRelease() {
+        let o = OverlayAutoHide(visible: true, delay: 0.2)
+        o.setHold("scrub", true)
+        o.setHold("sheet", true)
+        waitUntil(0.5) { !o.visible }
+        XCTAssertTrue(o.visible, "must not hide while scrubbing / a sheet is open")
+        o.setHold("scrub", false)
+        waitUntil(0.5) { !o.visible }
+        XCTAssertTrue(o.visible, "still one hold (sheet) left")
+        o.setHold("sheet", false)
+        waitUntil(1) { !o.visible }
+        XCTAssertFalse(o.visible, "should hide after the last hold is released")
+    }
+    func testOverlayHoldExpires() {
+        let o = OverlayAutoHide(visible: true, delay: 0.2)
+        o.setHold("menu", true, expiresAfter: 0.3)
+        waitUntil(0.25) { false }
+        XCTAssertTrue(o.visible)
+        waitUntil(1.5) { !o.visible }
+        XCTAssertFalse(o.visible, "menu hold should expire and the controls hide")
+    }
+    func testOverlayAutoHideDisabledKeepsControls() {
+        let o = OverlayAutoHide(visible: true, delay: 0.1, autoHideEnabled: false)
+        waitUntil(0.4) { !o.visible }
+        XCTAssertTrue(o.visible)
+    }
+
+    // MARK: Picture in Picture wiring
+    func testAutoPiPDefaultsOn() {
+        UserDefaults.standard.removeObject(forKey: "set.autoPiP.v2")
+        XCTAssertTrue(AppSettings.shared.autoPiP)
+        UserDefaults.standard.removeObject(forKey: "set.vlcPiP")
+        XCTAssertTrue(AppSettings.shared.vlcPiP)
+    }
+    func testPiPTimeRangeMath() {
+        let now = CMTime(seconds: 1000, preferredTimescale: 1000)
+        let r = PlayerController.pipTimeRange(position: 100, duration: 6251, now: now)
+        XCTAssertEqual(CMTimeGetSeconds(r.start), 900, accuracy: 0.01)
+        XCTAssertEqual(CMTimeGetSeconds(r.duration), 6251, accuracy: 0.01)
+        let live = PlayerController.pipTimeRange(position: 5, duration: 0, now: now)
+        XCTAssertTrue(live.duration.isPositiveInfinity)
+    }
+    func testAVPlayerPiPUsesOnScreenLayer() throws {
+        guard AVPictureInPictureController.isPictureInPictureSupported() else { throw XCTSkip("PiP not supported on this simulator") }
+        guard let url = Bundle.main.url(forResource: "bgtest", withExtension: "mp4") else { throw XCTSkip("no bgtest.mp4") }
+        AppSettings.shared.autoPiP = true
+        XCTAssertEqual(AVAudioSession.sharedInstance().category, .playback)
+        let c = PlayerController(request: PlaybackRequest(urls: [url], index: 0, forceEngine: .av))
+        let w = hostWindow(c.container)
+        c.start()
+        waitUntil(10) { c.av?.currentItem?.status == .readyToPlay }
+        let p = try XCTUnwrap(c.pip, "AVPlayer PiP controller not created")
+        XCTAssertTrue(p.playerLayer === c.container.avLayer, "PiP must use the on-screen AVPlayerLayer")
+        XCTAssertTrue(p.canStartPictureInPictureAutomaticallyFromInline, "auto PiP when leaving the app")
+        XCTAssertTrue(c.activePiP === p)
+        XCTAssertEqual(AVAudioSession.sharedInstance().mode, .moviePlayback)
+        c.close(); w.isHidden = true
+    }
+    func testVLCRendersIntoPiPSampleBufferLayer() throws {
+        XCTAssertTrue(VLCVideoCallbacks.available, "libvlc video callbacks not found in MobileVLCKit")
+        guard let url = Bundle.main.url(forResource: "bgtest", withExtension: "mkv") else { throw XCTSkip("no bgtest.mkv") }
+        AppSettings.shared.vlcPiP = true
+        AppSettings.shared.autoPiP = true
+        let c = PlayerController(request: PlaybackRequest(urls: [url], index: 0, forceEngine: .vlc))
+        let w = hostWindow(c.container)
+        c.start()
+        XCTAssertNotNil(c.vlc.flatMap { VLCVideoCallbacks.libvlcPlayer($0) }, "no libvlc player pointer")
+        XCTAssertTrue(c.vlcUsesSampleBuffer, "VLC should render through the PiP layer")
+        XCTAssertTrue(c.container.usingSampleBuffer)
+        XCTAssertFalse(c.container.sbLayer.isHidden)
+        waitUntil(15) { (c.frameSink?.framesDisplayed ?? 0) > 5 }
+        XCTAssertGreaterThan(c.frameSink?.framesDisplayed ?? 0, 5, "VLC frames never reached the sample-buffer layer")
+        XCTAssertGreaterThan(c.container.videoSize.width, 0)
+        XCTAssertNotNil(c.frameSink?.snapshot(), "no frame for screenshots")
+        if AVPictureInPictureController.isPictureInPictureSupported() {
+            let p = try XCTUnwrap(c.vlcPiP, "VLC PiP controller not created")
+            XCTAssertTrue(p.contentSource?.sampleBufferDisplayLayer === c.container.sbLayer)
+            XCTAssertTrue(p.contentSource?.sampleBufferPlaybackDelegate === c)
+            XCTAssertTrue(p.canStartPictureInPictureAutomaticallyFromInline)
+            XCTAssertTrue(c.activePiP === p)
+            // playback delegate drives VLC
+            waitUntil(5) { c.duration > 0 && c.isPlaying }
+            XCTAssertFalse(c.pictureInPictureControllerIsPlaybackPaused(p))
+            let r = c.pictureInPictureControllerTimeRangeForPlayback(p)
+            XCTAssertEqual(CMTimeGetSeconds(r.duration), c.duration, accuracy: 0.5)
+            c.pictureInPictureController(p, setPlaying: false)
+            XCTAssertTrue(c.pictureInPictureControllerIsPlaybackPaused(p))
+            waitUntil(3) { c.vlc?.state == .paused }
+            XCTAssertEqual(c.vlc?.state, .paused, "setPlaying(false) must pause VLC")
+            let before = c.position
+            let done = expectation(description: "skip completion")
+            c.pictureInPictureController(p, skipByInterval: CMTime(seconds: 10, preferredTimescale: 1)) { done.fulfill() }
+            wait(for: [done], timeout: 2)
+            XCTAssertEqual(c.position, min(before + 10, c.duration - 0.5), accuracy: 1.0)
+            c.pictureInPictureController(p, setPlaying: true)
+            XCTAssertFalse(c.pictureInPictureControllerIsPlaybackPaused(p))
+        }
         c.close(); w.isHidden = true
     }
 }
