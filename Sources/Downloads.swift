@@ -182,7 +182,7 @@ final class DownloadManager: NSObject, ObservableObject {
         let fromCD = filename(fromContentDisposition: http?.value(forHTTPHeaderField: "Content-Disposition"))
         let preferredIsFallback = preferred.hasPrefix("download-") || (preferred as NSString).pathExtension.isEmpty
         if preferredIsFallback, let cd = fromCD { name = cd }
-        else if preferredIsFallback, let s = response?.suggestedFilename, !s.isEmpty, s != "Unknown" { name = s }
+        else if preferred.hasPrefix("download-"), let s = response?.suggestedFilename, !s.isEmpty, s != "Unknown" { name = s }
         if (name as NSString).pathExtension.isEmpty, let e = ext(forMIME: response?.mimeType) { name += ".\(e)" }
         return sanitize(name)
     }

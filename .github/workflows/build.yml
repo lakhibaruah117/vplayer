@@ -31,6 +31,7 @@ jobs:
           path: VPlayer.ipa
   test:
     runs-on: macos-15-intel
+    timeout-minutes: 100
     steps:
       - uses: actions/checkout@v4
       - name: XcodeGen
@@ -62,21 +63,50 @@ jobs:
           ")
           echo "udid=$UDID" >> $GITHUB_OUTPUT
           xcrun simctl boot "$UDID" || true
-      - name: Run unit + UI tests
+      - name: Build for testing
         run: |
           set -o pipefail
+          xcodebuild build-for-testing -workspace VPlayer.xcworkspace -scheme VPlayer -configuration Debug -destination "id=${{ steps.sim.outputs.udid }}" -derivedDataPath simbuild CODE_SIGN_IDENTITY=- CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=YES > build-test.log 2>&1 || (grep -E "error:" build-test.log | sort -u | head -80; tail -40 build-test.log; exit 1)
+          xcrun simctl bootstatus "${{ steps.sim.outputs.udid }}" -b
+          sleep 20
+      - name: Unit tests
+        run: |
+          xcodebuild test-without-building -workspace VPlayer.xcworkspace -scheme VPlayer -destination "id=${{ steps.sim.outputs.udid }}" -derivedDataPath simbuild -only-testing:VPlayerTests -resultBundlePath UnitResults.xcresult > unit.log 2>&1; RC=$?
+          grep -E "Test Case .* (passed|failed)|Executed|error:" unit.log
+          exit $RC
+      - name: UI tests
+        if: always()
+        timeout-minutes: 50
+        run: |
           mkdir -p screens
           export TEST_RUNNER_SCREENSHOT_DIR="$PWD/screens"
-          xcodebuild test -workspace VPlayer.xcworkspace -scheme VPlayer -configuration Debug -destination "id=${{ steps.sim.outputs.udid }}" -derivedDataPath simbuild -resultBundlePath TestResults.xcresult CODE_SIGN_IDENTITY=- CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=YES > test.log 2>&1 || (echo "TESTS FAILED"; grep -E "error:|failed|Failing|Fatal|crash|Assertion" test.log | sort -u | head -150; tail -60 test.log; exit 1)
-          grep -E "Test Case .* (passed|failed)|Executed" test.log | tail -60
+          RC=1
+          for attempt in 1 2 3; do
+            rm -rf UIResults.xcresult
+            xcodebuild test-without-building -workspace VPlayer.xcworkspace -scheme VPlayer -destination "id=${{ steps.sim.outputs.udid }}" -derivedDataPath simbuild -only-testing:VPlayerUITests -resultBundlePath UIResults.xcresult -test-timeouts-enabled YES -maximum-test-execution-time-allowance 300 > ui.log 2>&1; RC=$?
+            grep -E "Test Case .* (passed|failed)|Executed|error:|encountered an error" ui.log
+            if [ $RC -eq 0 ]; then break; fi
+            if grep -q "failed to initialize for UI testing\|Timed out waiting for AX" ui.log; then
+              echo "Runner init failed (attempt $attempt) - rebooting simulator"
+              xcrun simctl shutdown "${{ steps.sim.outputs.udid }}" || true
+              xcrun simctl boot "${{ steps.sim.outputs.udid }}" || true
+              xcrun simctl bootstatus "${{ steps.sim.outputs.udid }}" -b
+              sleep 30
+            else
+              break
+            fi
+          done
+          exit $RC
       - name: Summaries & attachments
         if: always()
         run: |
-          grep -E "Test Case .* (passed|failed)|Executed|error:" test.log > test-summary.txt || true
-          xcrun xcresulttool get test-results summary --path TestResults.xcresult > test-results.json 2>/dev/null || true
-          xcrun xcresulttool get test-results tests --path TestResults.xcresult > test-tests.json 2>/dev/null || true
+          cat unit.log ui.log 2>/dev/null | grep -E "Test Case .* (passed|failed)|Executed|error:|encountered an error" > test-summary.txt || true
+          for R in UnitResults UIResults; do
+            xcrun xcresulttool get test-results summary --path $R.xcresult > $R-summary.json 2>/dev/null || true
+            xcrun xcresulttool get test-results tests --path $R.xcresult > $R-tests.json 2>/dev/null || true
+          done
           mkdir -p screens/attachments
-          xcrun xcresulttool export attachments --path TestResults.xcresult --output-path screens/attachments 2>/dev/null || true
+          xcrun xcresulttool export attachments --path UIResults.xcresult --output-path screens/attachments > /dev/null 2>&1 || true
           ls -la screens screens/attachments | head -80
       - uses: actions/upload-artifact@v4
         if: always()
@@ -84,7 +114,8 @@ jobs:
           name: test-results
           path: |
             screens
-            test.log
+            unit.log
+            ui.log
             test-summary.txt
-            test-results.json
-            test-tests.json
+            *-summary.json
+            *-tests.json
