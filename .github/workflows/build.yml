@@ -71,8 +71,9 @@ jobs:
           sleep 20
       - name: Unit tests
         run: |
-          xcodebuild test-without-building -workspace VPlayer.xcworkspace -scheme VPlayer -destination "id=${{ steps.sim.outputs.udid }}" -derivedDataPath simbuild -only-testing:VPlayerTests -resultBundlePath UnitResults.xcresult > unit.log 2>&1; RC=$?
-          grep -E "Test Case .* (passed|failed)|Executed|error:" unit.log
+          RC=0
+          xcodebuild test-without-building -workspace VPlayer.xcworkspace -scheme VPlayer -destination "id=${{ steps.sim.outputs.udid }}" -derivedDataPath simbuild -only-testing:VPlayerTests -resultBundlePath UnitResults.xcresult > unit.log 2>&1 || RC=$?
+          grep -E "Test Case .* (passed|failed)|Executed|error:" unit.log || true
           exit $RC
       - name: UI tests
         if: always()
@@ -83,8 +84,8 @@ jobs:
           RC=1
           for attempt in 1 2 3; do
             rm -rf UIResults.xcresult
-            xcodebuild test-without-building -workspace VPlayer.xcworkspace -scheme VPlayer -destination "id=${{ steps.sim.outputs.udid }}" -derivedDataPath simbuild -only-testing:VPlayerUITests -resultBundlePath UIResults.xcresult -test-timeouts-enabled YES -maximum-test-execution-time-allowance 300 > ui.log 2>&1; RC=$?
-            grep -E "Test Case .* (passed|failed)|Executed|error:|encountered an error" ui.log
+            xcodebuild test-without-building -workspace VPlayer.xcworkspace -scheme VPlayer -destination "id=${{ steps.sim.outputs.udid }}" -derivedDataPath simbuild -only-testing:VPlayerUITests -resultBundlePath UIResults.xcresult -test-timeouts-enabled YES -maximum-test-execution-time-allowance 300 > ui.log 2>&1 && RC=0 || RC=$?
+            grep -E "Test Case .* (passed|failed)|Executed|error:|encountered an error" ui.log || true
             if [ $RC -eq 0 ]; then break; fi
             if grep -q "failed to initialize for UI testing\|Timed out waiting for AX" ui.log; then
               echo "Runner init failed (attempt $attempt) - rebooting simulator"
