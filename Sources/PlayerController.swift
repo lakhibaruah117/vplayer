@@ -1,0 +1,666 @@
+import Foundation
+import UIKit
+import AVFoundation
+import AVKit
+import MediaPlayer
+import Photos
+import MobileVLCKit
+
+enum EngineKind: String { case vlc = "VLC", av = "AVPlayer" }
+enum AspectMode: String, CaseIterable, Identifiable {
+    case fit = "Fit", fill = "Fill", stretch = "Stretch", r169 = "16:9", r43 = "4:3"
+    var id: String { rawValue }
+}
+enum SleepMode: Equatable { case off, minutes(Int), endOfVideo }
+
+struct TrackOption: Identifiable, Hashable { let id: Int32; let name: String }
+
+struct PlaybackRequest: Identifiable {
+    let id = UUID()
+    var urls: [URL]
+    var index: Int
+    var title: String? = nil
+    var httpHeaders: [String: String] = [:]
+    var cookies: [HTTPCookie] = []
+    var forceEngine: EngineKind? = nil
+    var shuffle = false
+    var repeatAll = false
+}
+
+/// Hosts the engine's rendering view and applies aspect + zoom.
+final class PlayerContainerView: UIView {
+    let vlcView = UIView()
+    let avLayer = AVPlayerLayer()
+    var videoSize: CGSize = .zero { didSet { setNeedsLayout() } }
+    var aspect: AspectMode = .fit { didSet { setNeedsLayout() } }
+    var zoom: CGFloat = 1 { didSet { setNeedsLayout() } }
+    var usingAV = false { didSet { vlcView.isHidden = usingAV; avLayer.isHidden = !usingAV; setNeedsLayout() } }
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        backgroundColor = .black
+        clipsToBounds = true
+        vlcView.backgroundColor = .black
+        vlcView.isUserInteractionEnabled = false
+        addSubview(vlcView)
+        layer.addSublayer(avLayer)
+        avLayer.videoGravity = .resizeAspect
+    }
+    required init?(coder: NSCoder) { fatalError() }
+
+    private func fitted(_ ratio: CGFloat, in b: CGRect, fill: Bool) -> CGRect {
+        guard ratio > 0, b.width > 0, b.height > 0 else { return b }
+        let br = b.width / b.height
+        var w = b.width, h = b.height
+        if (ratio > br) != fill { h = w / ratio } else { w = h * ratio }
+        return CGRect(x: b.midX - w / 2, y: b.midY - h / 2, width: w, height: h)
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        CATransaction.begin(); CATransaction.setDisableActions(true)
+        let b = bounds
+        let vr = videoSize.height > 0 ? videoSize.width / videoSize.height : 16.0 / 9.0
+        var rect: CGRect
+        switch aspect {
+        case .fit: rect = fitted(vr, in: b, fill: false)
+        case .fill: rect = fitted(vr, in: b, fill: true)
+        case .stretch: rect = b
+        case .r169: rect = fitted(16.0 / 9.0, in: b, fill: false)
+        case .r43: rect = fitted(4.0 / 3.0, in: b, fill: false)
+        }
+        if videoSize == .zero && aspect != .stretch { rect = b }
+        let z = max(1, zoom)
+        let zr = CGRect(x: rect.midX - rect.width * z / 2, y: rect.midY - rect.height * z / 2, width: rect.width * z, height: rect.height * z)
+        avLayer.videoGravity = videoSize == .zero ? .resizeAspect : .resize
+        avLayer.frame = zr
+        // VLC keeps aspect inside its drawable; the controller sets videoAspectRatio for forced modes.
+        vlcView.frame = zr
+        CATransaction.commit()
+    }
+}
+
+final class PlayerController: NSObject, ObservableObject {
+    // Published state
+    @Published var isPlaying = false
+    @Published var isBuffering = true
+    @Published var position: Double = 0
+    @Published var duration: Double = 0
+    @Published var rate: Float = 1
+    @Published var title: String = ""
+    @Published var engine: EngineKind = .vlc
+    @Published var aspect: AspectMode = .fit { didSet { container.aspect = aspect; applyVLCAspect() } }
+    @Published var zoom: CGFloat = 1 { didSet { container.zoom = zoom } }
+    @Published var audioTracks: [TrackOption] = []
+    @Published var subtitleTracks: [TrackOption] = []
+    @Published var currentAudio: Int32 = -1
+    @Published var currentSubtitle: Int32 = -1
+    @Published var subtitleDelay: Double = 0 { didSet { applyDelays() } }
+    @Published var audioDelay: Double = 0 { didSet { applyDelays() } }
+    @Published var externalCueText: String?
+    @Published var abA: Double?
+    @Published var abB: Double?
+    @Published var loopOne = false
+    @Published var repeatAll = false
+    @Published var shuffle = false
+    @Published var sleep: SleepMode = .off
+    @Published var sleepFireDate: Date?
+    @Published var errorMessage: String?
+    @Published var pipActive = false
+    @Published var pipPossible = false
+    @Published var index = 0
+    @Published var playlist: [URL] = []
+    @Published var toast: String?
+
+    let container = PlayerContainerView()
+    private(set) var vlc: VLCMediaPlayer?
+    private(set) var av: AVPlayer?
+    private var avTimeObs: Any?
+    private var avKVO: [NSKeyValueObservation] = []
+    private var avOutput: AVPlayerItemVideoOutput?
+    private var pip: AVPictureInPictureController?
+    private var externalCues: [SubtitleCue] = []
+    private var externalSubURLForVLC: URL?
+    private var request: PlaybackRequest
+    private var pendingResume: Double = 0
+    private var didResume = false
+    private var lastSave = Date.distantPast
+    private var sleepTimer: Timer?
+    private var aspectPtr: UnsafeMutablePointer<CChar>?
+    private var cropPtr: UnsafeMutablePointer<CChar>?
+    private var savedVideoTrack: Int32 = 0
+    private var shuffleOrder: [Int] = []
+    private var closed = false
+    let settings = AppSettings.shared
+
+    var currentURL: URL? { playlist.indices.contains(index) ? playlist[index] : nil }
+
+    init(request: PlaybackRequest) {
+        self.request = request
+        super.init()
+        playlist = request.urls
+        index = min(max(0, request.index), max(0, request.urls.count - 1))
+        shuffle = request.shuffle
+        repeatAll = request.repeatAll
+        rate = Float(settings.defaultSpeed)
+        container.aspect = .fit
+        try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback, options: [])
+        try? AVAudioSession.sharedInstance().setActive(true)
+        setupRemoteCommands()
+        let nc = NotificationCenter.default
+        nc.addObserver(self, selector: #selector(didEnterBackground), name: UIApplication.didEnterBackgroundNotification, object: nil)
+        nc.addObserver(self, selector: #selector(willEnterForeground), name: UIApplication.willEnterForegroundNotification, object: nil)
+        nc.addObserver(self, selector: #selector(audioInterrupted(_:)), name: AVAudioSession.interruptionNotification, object: nil)
+    }
+
+    deinit { NotificationCenter.default.removeObserver(self) }
+
+    // MARK: Loading
+    func start() { load(index: index) }
+
+    private func chooseEngine(for url: URL) -> EngineKind {
+        if let f = request.forceEngine { return f }
+        let ext = url.pathExtension.lowercased()
+        if !request.cookies.isEmpty || !request.httpHeaders.isEmpty { return .av }
+        if ext == "m3u8" { return .av }
+        if settings.preferAVForNative && MediaFormats.avNative.contains(ext) { return .av }
+        if !url.isFileURL && ext.isEmpty { return .vlc }
+        return .vlc
+    }
+
+    func load(index i: Int, engineOverride: EngineKind? = nil, keepPosition: Bool = false) {
+        guard playlist.indices.contains(i) else { return }
+        let keep = keepPosition ? position : 0
+        saveProgress()
+        teardownEngines()
+        index = i
+        let url = playlist[i]
+        title = request.title ?? url.deletingPathExtension().lastPathComponent.removingPercentEncoding ?? url.lastPathComponent
+        if request.title != nil && playlist.count > 1 { title = url.deletingPathExtension().lastPathComponent }
+        position = 0; duration = PlaybackStore.shared.duration(url) ?? 0
+        audioTracks = []; subtitleTracks = []; externalCues = []; externalCueText = nil; externalSubURLForVLC = nil
+        abA = nil; abB = nil; errorMessage = nil; isBuffering = true; didResume = false
+        container.videoSize = .zero; zoom = 1
+        pendingResume = keepPosition ? keep : (settings.resume ? PlaybackStore.shared.position(url) : 0)
+        if pendingResume < 3 { pendingResume = 0 }
+        engine = engineOverride ?? chooseEngine(for: url)
+        // auto-load sidecar subtitle with same name
+        let sidecar = sidecarSubtitle(for: url)
+        if engine == .av { loadAV(url) } else { loadVLC(url) }
+        if let s = sidecar { addExternalSubtitle(s, announce: false) }
+        updateNowPlaying()
+    }
+
+    private func sidecarSubtitle(for url: URL) -> URL? {
+        guard url.isFileURL else { return nil }
+        let base = url.deletingPathExtension()
+        for e in ["srt", "ass", "ssa", "vtt"] {
+            let c = base.appendingPathExtension(e)
+            if FileManager.default.fileExists(atPath: c.path) { return c }
+        }
+        return nil
+    }
+
+    private func loadVLC(_ url: URL) {
+        container.usingAV = false
+        let colorInt = Int(UInt32(settings.subtitleColorHex, radix: 16) ?? 0xFFFFFF)
+        let opts = ["--sub-text-scale=\(settings.subtitleScale)", "--freetype-color=\(colorInt)", "--freetype-outline-thickness=4"]
+        let p = VLCMediaPlayer(options: opts)
+        p.delegate = self
+        p.drawable = container.vlcView
+        let media = VLCMedia(url: url)
+        media.addOption(":network-caching=1500")
+        p.media = media
+        vlc = p
+        p.play()
+        p.rate = rate
+    }
+
+    private func loadAV(_ url: URL) {
+        container.usingAV = true
+        var options: [String: Any] = [:]
+        if !request.cookies.isEmpty { options[AVURLAssetHTTPCookiesKey] = request.cookies }
+        if !request.httpHeaders.isEmpty { options["AVURLAssetHTTPHeaderFieldsKey"] = request.httpHeaders }
+        let asset = AVURLAsset(url: url, options: options)
+        let item = AVPlayerItem(asset: asset)
+        let out = AVPlayerItemVideoOutput(pixelBufferAttributes: [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA])
+        item.add(out)
+        avOutput = out
+        let p = AVPlayer(playerItem: item)
+        p.allowsExternalPlayback = true
+        p.automaticallyWaitsToMinimizeStalling = true
+        av = p
+        container.avLayer.player = p
+        avTimeObs = p.addPeriodicTimeObserver(forInterval: CMTime(seconds: 0.25, preferredTimescale: 600), queue: .main) { [weak self] t in
+            self?.avTick(CMTimeGetSeconds(t))
+        }
+        avKVO.append(item.observe(\.status, options: [.new]) { [weak self] item, _ in
+            DispatchQueue.main.async { self?.avStatusChanged(item) }
+        })
+        avKVO.append(item.observe(\.presentationSize, options: [.new]) { [weak self] item, _ in
+            DispatchQueue.main.async { self?.container.videoSize = item.presentationSize }
+        })
+        avKVO.append(p.observe(\.timeControlStatus, options: [.new]) { [weak self] p, _ in
+            DispatchQueue.main.async {
+                self?.isPlaying = p.timeControlStatus == .playing
+                self?.isBuffering = p.timeControlStatus == .waitingToPlayAtSpecifiedRate
+                self?.updateNowPlaying()
+            }
+        })
+        NotificationCenter.default.addObserver(self, selector: #selector(avEnded), name: .AVPlayerItemDidPlayToEndTime, object: item)
+        setupPiP()
+        p.playImmediately(atRate: rate)
+    }
+
+    private func avStatusChanged(_ item: AVPlayerItem) {
+        switch item.status {
+        case .readyToPlay:
+            let d = CMTimeGetSeconds(item.duration)
+            if d.isFinite && d > 0 { duration = d; if let u = currentURL { PlaybackStore.shared.setDuration(d, for: u) } }
+            refreshAVTracks(item)
+            if pendingResume > 0 && !didResume {
+                didResume = true
+                seek(to: pendingResume)
+                showToast("Resumed at \(Fmt.time(pendingResume))")
+            }
+        case .failed:
+            let msg = item.error?.localizedDescription ?? "Playback failed"
+            // Fall back to VLC for local/remote files AVPlayer can't open
+            if request.cookies.isEmpty, let i = Optional(index) {
+                showToast("AVPlayer failed, switching to VLC")
+                load(index: i, engineOverride: .vlc)
+            } else { errorMessage = msg }
+        default: break
+        }
+    }
+
+    private func refreshAVTracks(_ item: AVPlayerItem) {
+        let asset = item.asset
+        if let g = asset.mediaSelectionGroup(forMediaCharacteristic: .audible) {
+            audioTracks = g.options.enumerated().map { TrackOption(id: Int32($0.offset), name: $0.element.displayName) }
+            if let sel = item.currentMediaSelection.selectedMediaOption(in: g), let i = g.options.firstIndex(of: sel) { currentAudio = Int32(i) }
+        }
+        var subs: [TrackOption] = [TrackOption(id: -1, name: "Off")]
+        if let g = asset.mediaSelectionGroup(forMediaCharacteristic: .legible) {
+            subs += g.options.enumerated().map { TrackOption(id: Int32($0.offset), name: $0.element.displayName) }
+            if let sel = item.currentMediaSelection.selectedMediaOption(in: g), let i = g.options.firstIndex(of: sel) { currentSubtitle = Int32(i) } else { currentSubtitle = -1 }
+        }
+        if !externalCues.isEmpty { subs.append(TrackOption(id: 9999, name: "External subtitle")) }
+        subtitleTracks = subs
+    }
+
+    private func avTick(_ t: Double) {
+        guard t.isFinite else { return }
+        position = t
+        if let item = av?.currentItem {
+            let d = CMTimeGetSeconds(item.duration)
+            if d.isFinite && d > 0 { duration = d }
+        }
+        tickCommon()
+    }
+
+    @objc private func avEnded() { DispatchQueue.main.async { self.handleEnded() } }
+
+    private func tickCommon() {
+        if !externalCues.isEmpty && (currentSubtitle == 9999 || engine == .av && currentSubtitle == 9999) {
+            externalCueText = SubtitleParser.cue(at: position - subtitleDelay, in: externalCues)
+        } else if externalCueText != nil { externalCueText = nil }
+        if let a = abA, let b = abB, b > a, position >= b { seek(to: a) }
+        if Date().timeIntervalSince(lastSave) > 5 { saveProgress() }
+        if Int(position * 4) % 4 == 0 { updateNowPlaying() }
+    }
+
+    // MARK: Teardown
+    private func teardownEngines() {
+        if let v = vlc { v.delegate = nil; v.stop(); v.drawable = nil }
+        vlc = nil
+        if let o = avTimeObs { av?.removeTimeObserver(o) }
+        avTimeObs = nil
+        avKVO.forEach { $0.invalidate() }; avKVO = []
+        if let item = av?.currentItem { NotificationCenter.default.removeObserver(self, name: .AVPlayerItemDidPlayToEndTime, object: item) }
+        av?.pause(); av = nil
+        container.avLayer.player = nil
+        pip?.delegate = nil; pip = nil; pipPossible = false
+        avOutput = nil
+    }
+
+    func close() {
+        guard !closed else { return }
+        closed = true
+        saveProgress()
+        sleepTimer?.invalidate()
+        teardownEngines()
+        if let p = aspectPtr { free(p); aspectPtr = nil }
+        if let p = cropPtr { free(p); cropPtr = nil }
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+        let cc = MPRemoteCommandCenter.shared()
+        [cc.playCommand, cc.pauseCommand, cc.togglePlayPauseCommand, cc.nextTrackCommand, cc.previousTrackCommand, cc.changePlaybackPositionCommand, cc.skipForwardCommand, cc.skipBackwardCommand].forEach { $0.removeTarget(nil) }
+    }
+
+    func saveProgress() {
+        lastSave = Date()
+        guard let u = currentURL, duration > 0 || position > 0 else { return }
+        PlaybackStore.shared.save(position: position, duration: duration, for: u)
+    }
+
+    // MARK: Transport
+    func togglePlay() { isPlaying ? pause() : play() }
+    func play() {
+        if engine == .av { av?.playImmediately(atRate: rate) } else { vlc?.play(); vlc?.rate = rate }
+        isPlaying = true
+        updateNowPlaying()
+    }
+    func pause() {
+        if engine == .av { av?.pause() } else { vlc?.pause() }
+        isPlaying = false
+        saveProgress(); updateNowPlaying()
+    }
+    func seek(to t: Double) {
+        let target = max(0, duration > 0 ? min(t, duration - 0.5) : t)
+        if engine == .av {
+            av?.seek(to: CMTime(seconds: target, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
+        } else if let v = vlc {
+            if duration > 0, v.isSeekable { v.position = Float(target / duration) } else { v.time = VLCTime(int: Int32(target * 1000)) }
+        }
+        position = target
+        updateNowPlaying()
+    }
+    func skip(_ s: Double) { seek(to: position + s) }
+    func setRate(_ r: Float) {
+        rate = r
+        if engine == .av { if isPlaying { av?.rate = r } } else { vlc?.rate = r }
+        updateNowPlaying()
+    }
+
+    func next() {
+        guard !playlist.isEmpty else { return }
+        if shuffle && playlist.count > 1 {
+            var n = Int.random(in: 0..<playlist.count)
+            while n == index { n = Int.random(in: 0..<playlist.count) }
+            load(index: n)
+        } else if index + 1 < playlist.count { load(index: index + 1) }
+        else if repeatAll { load(index: 0) }
+    }
+    func previous() {
+        if position > 5 { seek(to: 0); return }
+        if index > 0 { load(index: index - 1) } else if repeatAll { load(index: playlist.count - 1) }
+    }
+    var hasNext: Bool { index + 1 < playlist.count || (repeatAll && playlist.count > 1) || (shuffle && playlist.count > 1) }
+    var hasPrevious: Bool { index > 0 || repeatAll }
+
+    private func handleEnded() {
+        if sleep == .endOfVideo { pause(); sleep = .off; showToast("Sleep timer: stopped"); return }
+        if loopOne { load(index: index); return }
+        if let u = currentURL { PlaybackStore.shared.save(position: duration, duration: duration, for: u) }
+        if settings.autoNext && hasNext { next() } else { isPlaying = false }
+    }
+
+    // MARK: A-B, sleep
+    func markAB() {
+        if abA == nil { abA = position; showToast("A set at \(Fmt.time(position))") }
+        else if abB == nil { if position > (abA ?? 0) + 0.5 { abB = position; showToast("Repeating A–B") } }
+        else { abA = nil; abB = nil; showToast("A–B repeat off") }
+    }
+    func setSleep(_ m: SleepMode) {
+        sleep = m
+        sleepTimer?.invalidate(); sleepFireDate = nil
+        if case .minutes(let mins) = m {
+            let fire = Date().addingTimeInterval(Double(mins * 60))
+            sleepFireDate = fire
+            sleepTimer = Timer.scheduledTimer(withTimeInterval: Double(mins * 60), repeats: false) { [weak self] _ in
+                self?.pause(); self?.sleep = .off; self?.sleepFireDate = nil; self?.showToast("Sleep timer: paused")
+            }
+        }
+        switch m {
+        case .off: showToast("Sleep timer off")
+        case .minutes(let x): showToast("Sleep in \(x) min")
+        case .endOfVideo: showToast("Stop at end of video")
+        }
+    }
+
+    // MARK: Tracks
+    func selectAudio(_ id: Int32) {
+        currentAudio = id
+        if engine == .av, let item = av?.currentItem, let g = item.asset.mediaSelectionGroup(forMediaCharacteristic: .audible), g.options.indices.contains(Int(id)) {
+            item.select(g.options[Int(id)], in: g)
+        } else { vlc?.currentAudioTrackIndex = id }
+    }
+    func selectSubtitle(_ id: Int32) {
+        currentSubtitle = id
+        if engine == .av, let item = av?.currentItem, let g = item.asset.mediaSelectionGroup(forMediaCharacteristic: .legible) {
+            if id >= 0 && id != 9999 && g.options.indices.contains(Int(id)) { item.select(g.options[Int(id)], in: g) } else { item.select(nil, in: g) }
+        } else if engine == .vlc { vlc?.currentVideoSubTitleIndex = id }
+        if id != 9999 { externalCueText = nil }
+    }
+    func addExternalSubtitle(_ url: URL, announce: Bool = true) {
+        let access = url.startAccessingSecurityScopedResource()
+        defer { if access { url.stopAccessingSecurityScopedResource() } }
+        // keep a local copy so VLC can read it
+        var local = url
+        if !url.path.hasPrefix(Paths.documents.path) {
+            let dir = Paths.ensure(Paths.caches.deletingLastPathComponent().appendingPathComponent("subs", isDirectory: true))
+            let dest = dir.appendingPathComponent(url.lastPathComponent)
+            try? FileManager.default.removeItem(at: dest)
+            if (try? FileManager.default.copyItem(at: url, to: dest)) != nil { local = dest }
+        }
+        if engine == .vlc, let v = vlc {
+            v.addPlaybackSlave(local, type: .subtitle, enforce: true)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1) { self.refreshVLCTracks() }
+        } else {
+            externalCues = SubtitleParser.parse(url: local)
+            if !subtitleTracks.contains(where: { $0.id == 9999 }) { subtitleTracks.append(TrackOption(id: 9999, name: "External: \(url.lastPathComponent)")) }
+            currentSubtitle = 9999
+            if let item = av?.currentItem, let g = item.asset.mediaSelectionGroup(forMediaCharacteristic: .legible) { item.select(nil, in: g) }
+        }
+        if announce { showToast("Subtitle loaded") }
+    }
+    private func refreshVLCTracks() {
+        guard let v = vlc else { return }
+        let an = (v.audioTrackNames as? [String]) ?? []
+        let ai = (v.audioTrackIndexes as? [NSNumber]) ?? []
+        audioTracks = zip(ai, an).map { TrackOption(id: $0.int32Value, name: $1) }
+        currentAudio = v.currentAudioTrackIndex
+        let sn = (v.videoSubTitlesNames as? [String]) ?? []
+        let si = (v.videoSubTitlesIndexes as? [NSNumber]) ?? []
+        subtitleTracks = zip(si, sn).map { TrackOption(id: $0.int32Value, name: $1) }
+        currentSubtitle = v.currentVideoSubTitleIndex
+    }
+    private func applyDelays() {
+        guard engine == .vlc, let v = vlc else { return }
+        v.currentVideoSubTitleDelay = Int(subtitleDelay * 1_000_000)
+        v.currentAudioPlaybackDelay = Int(audioDelay * 1_000_000)
+    }
+
+    private func applyVLCAspect() {
+        guard let v = vlc else { return }
+        if let p = aspectPtr { v.videoAspectRatio = nil; free(p); aspectPtr = nil }
+        if let p = cropPtr { v.videoCropGeometry = nil; free(p); cropPtr = nil }
+        let b = container.bounds.size
+        switch aspect {
+        case .fit: break
+        case .fill:
+            if b.width > 0 && b.height > 0 { cropPtr = strdup("\(Int(b.width)):\(Int(b.height))"); v.videoCropGeometry = cropPtr }
+        case .stretch:
+            if b.width > 0 && b.height > 0 { aspectPtr = strdup("\(Int(b.width)):\(Int(b.height))"); v.videoAspectRatio = aspectPtr }
+        case .r169: aspectPtr = strdup("16:9"); v.videoAspectRatio = aspectPtr
+        case .r43: aspectPtr = strdup("4:3"); v.videoAspectRatio = aspectPtr
+        }
+    }
+    func containerResized() { if aspect == .fill || aspect == .stretch { applyVLCAspect() } }
+
+    func switchEngine() {
+        load(index: index, engineOverride: engine == .av ? .vlc : .av, keepPosition: true)
+        showToast("Engine: \(engine.rawValue)")
+    }
+
+    // MARK: Screenshot
+    func screenshot() {
+        let save: (UIImage) -> Void = { img in
+            PHPhotoLibrary.requestAuthorization(for: .addOnly) { status in
+                guard status == .authorized || status == .limited else {
+                    DispatchQueue.main.async { self.showToast("Allow Photos access to save screenshots") }; return
+                }
+                PHPhotoLibrary.shared().performChanges({ PHAssetChangeRequest.creationRequestForAsset(from: img) }) { ok, _ in
+                    DispatchQueue.main.async { self.showToast(ok ? "Screenshot saved to Photos" : "Could not save screenshot") }
+                }
+            }
+        }
+        if engine == .av {
+            guard let out = avOutput, let item = av?.currentItem else { return }
+            let t = item.currentTime()
+            if let pb = out.copyPixelBuffer(forItemTime: t, itemTimeForDisplay: nil) {
+                let ci = CIImage(cvPixelBuffer: pb)
+                if let cg = CIContext().createCGImage(ci, from: ci.extent) { save(UIImage(cgImage: cg)); return }
+            }
+            if let u = currentURL, u.isFileURL {
+                let gen = AVAssetImageGenerator(asset: item.asset)
+                gen.appliesPreferredTrackTransform = true
+                gen.requestedTimeToleranceBefore = .zero; gen.requestedTimeToleranceAfter = .zero
+                if let cg = try? gen.copyCGImage(at: t, actualTime: nil) { save(UIImage(cgImage: cg)) }
+            }
+        } else if let v = vlc {
+            let path = NSTemporaryDirectory() + "snap-\(UUID().uuidString).png"
+            v.saveVideoSnapshot(at: path, withWidth: 0, andHeight: 0)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
+                if let img = UIImage(contentsOfFile: path) { save(img); try? FileManager.default.removeItem(atPath: path) }
+                else { self.showToast("Screenshot failed") }
+            }
+        }
+    }
+
+    // MARK: PiP
+    private func setupPiP() {
+        guard AVPictureInPictureController.isPictureInPictureSupported() else { return }
+        let c = AVPictureInPictureController(playerLayer: container.avLayer)
+        c?.delegate = self
+        c?.canStartPictureInPictureAutomaticallyFromInline = settings.autoPiP
+        pip = c
+        if let c { avKVO.append(c.observe(\.isPictureInPicturePossible, options: [.initial, .new]) { [weak self] c, _ in
+            DispatchQueue.main.async { self?.pipPossible = c.isPictureInPicturePossible }
+        }) }
+    }
+    func togglePiP() {
+        if engine != .av {
+            showToast("Switching to AVPlayer for Picture in Picture")
+            load(index: index, engineOverride: .av, keepPosition: true)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { self.pip?.startPictureInPicture() }
+            return
+        }
+        guard let p = pip else { showToast("PiP not available"); return }
+        p.isPictureInPictureActive ? p.stopPictureInPicture() : p.startPictureInPicture()
+    }
+
+    // MARK: Background
+    @objc private func didEnterBackground() {
+        guard !closed else { return }
+        if !settings.backgroundAudio { if !pipActive { pause() }; return }
+        if engine == .av, !pipActive { container.avLayer.player = nil }
+        if engine == .vlc, let v = vlc { savedVideoTrack = v.currentVideoTrackIndex; v.currentVideoTrackIndex = -1 }
+    }
+    @objc private func willEnterForeground() {
+        guard !closed else { return }
+        if engine == .av { container.avLayer.player = av }
+        if engine == .vlc, let v = vlc, savedVideoTrack != 0 { v.currentVideoTrackIndex = savedVideoTrack; savedVideoTrack = 0 }
+    }
+    @objc private func audioInterrupted(_ n: Notification) {
+        guard let raw = n.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt, let type = AVAudioSession.InterruptionType(rawValue: raw) else { return }
+        if type == .began { DispatchQueue.main.async { self.pause() } }
+    }
+
+    // MARK: Now playing / remote
+    private func setupRemoteCommands() {
+        let cc = MPRemoteCommandCenter.shared()
+        cc.playCommand.addTarget { [weak self] _ in self?.play(); return .success }
+        cc.pauseCommand.addTarget { [weak self] _ in self?.pause(); return .success }
+        cc.togglePlayPauseCommand.addTarget { [weak self] _ in self?.togglePlay(); return .success }
+        cc.nextTrackCommand.addTarget { [weak self] _ in self?.next(); return .success }
+        cc.previousTrackCommand.addTarget { [weak self] _ in self?.previous(); return .success }
+        // Next/previous track on lock screen & Control Center (skip buttons would replace them there).
+        cc.nextTrackCommand.isEnabled = true
+        cc.previousTrackCommand.isEnabled = true
+        cc.skipForwardCommand.isEnabled = false
+        cc.skipBackwardCommand.isEnabled = false
+        cc.skipForwardCommand.preferredIntervals = [NSNumber(value: settings.seekStep)]
+        cc.skipBackwardCommand.preferredIntervals = [NSNumber(value: settings.seekStep)]
+        cc.skipForwardCommand.addTarget { [weak self] _ in self?.skip(Double(self?.settings.seekStep ?? 10)); return .success }
+        cc.skipBackwardCommand.addTarget { [weak self] _ in self?.skip(-Double(self?.settings.seekStep ?? 10)); return .success }
+        cc.changePlaybackPositionCommand.addTarget { [weak self] e in
+            if let e = e as? MPChangePlaybackPositionCommandEvent { self?.seek(to: e.positionTime) }
+            return .success
+        }
+    }
+    func updateNowPlaying() {
+        guard !closed else { return }
+        var info: [String: Any] = [
+            MPMediaItemPropertyTitle: title,
+            MPNowPlayingInfoPropertyElapsedPlaybackTime: position,
+            MPMediaItemPropertyPlaybackDuration: duration,
+            MPNowPlayingInfoPropertyPlaybackRate: isPlaying ? Double(rate) : 0.0,
+            MPNowPlayingInfoPropertyMediaType: MPNowPlayingInfoMediaType.video.rawValue
+        ]
+        if let u = currentURL, let img = Thumbnails.shared.cached(u) {
+            info[MPMediaItemPropertyArtwork] = MPMediaItemArtwork(boundsSize: img.size) { _ in img }
+        }
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+    }
+
+    func showToast(_ s: String) {
+        toast = s
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in if self?.toast == s { self?.toast = nil } }
+    }
+}
+
+// MARK: VLC delegate
+extension PlayerController: VLCMediaPlayerDelegate {
+    func mediaPlayerStateChanged(_ aNotification: Notification) {
+        guard let v = vlc else { return }
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.vlc === v else { return }
+            switch v.state {
+            case .playing:
+                self.isPlaying = true; self.isBuffering = false
+                self.refreshVLCTracks()
+                let size = v.videoSize
+                if size.width > 0 { self.container.videoSize = size }
+                if let len = v.media?.length.intValue, len > 0 { self.duration = Double(len) / 1000 }
+                if self.pendingResume > 0 && !self.didResume {
+                    self.didResume = true
+                    let t = self.pendingResume
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { self.seek(to: t); self.showToast("Resumed at \(Fmt.time(t))") }
+                }
+                self.applyDelays(); self.applyVLCAspect()
+                if v.rate != self.rate { v.rate = self.rate }
+            case .paused: self.isPlaying = false; self.isBuffering = false
+            case .buffering: if !v.isPlaying { self.isBuffering = true }
+            case .opening: self.isBuffering = true
+            case .esAdded: self.refreshVLCTracks()
+            case .ended: self.isPlaying = false; self.handleEnded()
+            case .stopped:
+                self.isPlaying = false
+                if self.duration > 0 && self.position >= self.duration - 2 { self.handleEnded() }
+            case .error: self.isPlaying = false; self.errorMessage = "This file could not be played."
+            @unknown default: break
+            }
+            self.updateNowPlaying()
+        }
+    }
+    func mediaPlayerTimeChanged(_ aNotification: Notification) {
+        guard let v = vlc else { return }
+        let t = Double(v.time.intValue) / 1000
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.vlc === v else { return }
+            self.position = t
+            if self.isBuffering { self.isBuffering = false }
+            if self.duration <= 0, let len = v.media?.length.intValue, len > 0 { self.duration = Double(len) / 1000 }
+            if self.container.videoSize == .zero { let s = v.videoSize; if s.width > 0 { self.container.videoSize = s } }
+            self.tickCommon()
+        }
+    }
+}
+
+// MARK: PiP delegate
+extension PlayerController: AVPictureInPictureControllerDelegate {
+    func pictureInPictureControllerDidStartPictureInPicture(_ c: AVPictureInPictureController) { pipActive = true }
+    func pictureInPictureControllerDidStopPictureInPicture(_ c: AVPictureInPictureController) { pipActive = false }
+    func pictureInPictureController(_ c: AVPictureInPictureController, restoreUserInterfaceForPictureInPictureStopWithCompletionHandler completionHandler: @escaping (Bool) -> Void) { completionHandler(true) }
+}

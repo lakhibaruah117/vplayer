@@ -1,0 +1,80 @@
+name: Build IPA
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - run: brew install xcodegen
+      - run: xcodegen generate
+      - run: pod install --repo-update
+      - name: Build (device, unsigned)
+        run: |
+          set -o pipefail
+          xcodebuild -workspace VPlayer.xcworkspace -scheme VPlayer -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath build CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" build > xcodebuild.log 2>&1 || (grep -E "error:|fatal|ld:" xcodebuild.log | sort -u | head -100; tail -40 xcodebuild.log; exit 1)
+          grep -E "warning: .*(deprecated)" xcodebuild.log | wc -l
+          test -d build/Build/Products/Release-iphoneos/VPlayer.app
+      - name: Package IPA
+        run: |
+          mkdir -p Payload && cp -R build/Build/Products/Release-iphoneos/VPlayer.app Payload/
+          ls -la Payload/VPlayer.app; ls -la Payload/VPlayer.app/Frameworks || true
+          zip -qry VPlayer.ipa Payload
+          ls -la VPlayer.ipa
+      - uses: actions/upload-artifact@v4
+        with:
+          name: VPlayer-ipa
+          path: VPlayer.ipa
+  test:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - run: brew install xcodegen
+      - run: xcodegen generate
+      - run: pod install --repo-update
+      - name: Pick simulator
+        id: sim
+        run: |
+          xcodebuild -version
+          UDID=$(xcrun simctl list devices available -j | python3 -c "
+          import json,sys
+          d=json.load(sys.stdin)['devices']
+          best=None
+          for rt,devs in d.items():
+              if 'iOS' not in rt: continue
+              for x in devs:
+                  if x['name'].startswith('iPhone 16') and 'Plus' not in x['name'] and 'e' != x['name'][-1]:
+                      if best is None or rt>best[0]: best=(rt,x['udid'],x['name'])
+          if not best:
+              for rt,devs in d.items():
+                  for x in devs:
+                      if 'iOS' in rt and x['name'].startswith('iPhone'): best=(rt,x['udid'],x['name'])
+          print(best[1]); print(best, file=sys.stderr)
+          ")
+          echo "udid=$UDID" >> $GITHUB_OUTPUT
+          xcrun simctl boot "$UDID" || true
+      - name: Run unit + UI tests
+        run: |
+          set -o pipefail
+          mkdir -p screens
+          export TEST_RUNNER_SCREENSHOT_DIR="$PWD/screens"
+          xcodebuild test -workspace VPlayer.xcworkspace -scheme VPlayer -configuration Debug -destination "id=${{ steps.sim.outputs.udid }}" -derivedDataPath simbuild -resultBundlePath TestResults.xcresult CODE_SIGN_IDENTITY=- CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=YES > test.log 2>&1 || (echo "TESTS FAILED"; grep -E "error:|failed|Failing|Fatal|crash|Assertion" test.log | sort -u | head -150; tail -60 test.log; exit 1)
+          grep -E "Test Case .* (passed|failed)|Executed" test.log | tail -60
+      - name: Summaries & attachments
+        if: always()
+        run: |
+          grep -E "Test Case .* (passed|failed)|Executed|error:" test.log > test-summary.txt || true
+          xcrun xcresulttool get test-results summary --path TestResults.xcresult > test-results.json 2>/dev/null || true
+          xcrun xcresulttool get test-results tests --path TestResults.xcresult > test-tests.json 2>/dev/null || true
+          mkdir -p screens/attachments
+          xcrun xcresulttool export attachments --path TestResults.xcresult --output-path screens/attachments 2>/dev/null || true
+          ls -la screens screens/attachments | head -80
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: test-results
+          path: |
+            screens
+            test.log
+            test-summary.txt
+            test-results.json
+            test-tests.json

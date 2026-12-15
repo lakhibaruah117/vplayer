@@ -1,0 +1,8 @@
+*.xcodeproj
+*.xcworkspace
+Pods/
+Podfile.lock
+build/
+simbuild/
+*.ipa
+screens/
