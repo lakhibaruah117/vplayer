@@ -25,6 +25,14 @@ final class TeraboxModel: NSObject, ObservableObject {
     private var pendingWebDownloadName: [ObjectIdentifier: (String, String?)] = [:]
 
     static let home = URL(string: "https://www.terabox.com/")!
+    // In desktop mode: force a wide viewport the page can be zoomed out of, and undo overflow-x:hidden so sideways scroll works.
+    static let desktopFitJS = """
+    (function(){ if (!/Macintosh/.test(navigator.userAgent)) return;
+      var m=document.querySelector('meta[name=viewport]'); if(!m){m=document.createElement('meta');m.name='viewport';document.head.appendChild(m);}
+      m.content='width=1280, initial-scale=0.3, minimum-scale=0.1, maximum-scale=5, user-scalable=yes';
+      var st=document.createElement('style'); st.textContent='html,body{overflow-x:auto !important; overflow-y:auto !important; touch-action:auto !important;}';
+      document.head.appendChild(st); })();
+    """
     static let desktopUA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15"
     static let mobileUA = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1"
 
@@ -62,13 +70,19 @@ final class TeraboxModel: NSObject, ObservableObject {
         cfg.mediaTypesRequiringUserActionForPlayback = []
         let uc = WKUserContentController()
         uc.addUserScript(WKUserScript(source: Self.hookJS, injectionTime: .atDocumentStart, forMainFrameOnly: false))
+        uc.addUserScript(WKUserScript(source: Self.desktopFitJS, injectionTime: .atDocumentEnd, forMainFrameOnly: true))
         cfg.userContentController = uc
+        cfg.defaultWebpagePreferences.preferredContentMode = AppSettings.shared.teraboxDesktopMode ? .desktop : .mobile
         webView = WKWebView(frame: .zero, configuration: cfg)
+        webView.scrollView.isScrollEnabled = true
+        webView.scrollView.alwaysBounceHorizontal = true
+        webView.scrollView.minimumZoomScale = 0.2
+        webView.scrollView.maximumZoomScale = 5
         super.init()
         uc.add(WeakScriptHandler(self), name: "vp")
         webView.navigationDelegate = self
         webView.uiDelegate = self
-        webView.allowsBackForwardNavigationGestures = true
+        webView.allowsBackForwardNavigationGestures = !AppSettings.shared.teraboxDesktopMode
         webView.customUserAgent = AppSettings.shared.teraboxDesktopMode ? Self.desktopUA : Self.mobileUA
         webView.accessibilityIdentifier = "teraboxWebView"
         kvo.append(webView.observe(\.canGoBack) { [weak self] w, _ in DispatchQueue.main.async { self?.canGoBack = w.canGoBack } })
@@ -90,6 +104,8 @@ final class TeraboxModel: NSObject, ObservableObject {
     func setDesktop(_ on: Bool) {
         AppSettings.shared.teraboxDesktopMode = on
         webView.customUserAgent = on ? Self.desktopUA : Self.mobileUA
+        webView.allowsBackForwardNavigationGestures = !on
+        webView.configuration.defaultWebpagePreferences.preferredContentMode = on ? .desktop : .mobile
         webView.reload()
     }
 
