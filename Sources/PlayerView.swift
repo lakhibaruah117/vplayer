@@ -528,6 +528,7 @@ struct PlayerView: View {
     private func kick() { scheduleHide() }
     private func scheduleHide() {
         hideWork?.cancel()
+        if TestSupport.isUITest { return } // keep controls visible for UI tests
         let w = DispatchWorkItem { if c.isPlaying && !scrubbing { withAnimation { showControls = false } } }
         hideWork = w
         DispatchQueue.main.asyncAfter(deadline: .now() + 3, execute: w)

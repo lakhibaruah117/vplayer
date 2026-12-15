@@ -131,6 +131,7 @@ final class VPlayerUITests: XCTestCase {
         app.buttons["newPlaylistButton"].tap()
         let field = app.alerts.textFields.firstMatch
         XCTAssertTrue(field.waitForExistence(timeout: 5))
+        field.tap()
         field.typeText("Road Trip")
         app.alerts.buttons["Create"].tap()
         let row = app.buttons["playlist_Road Trip"]
