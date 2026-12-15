@@ -277,7 +277,7 @@ final class PlayerController: NSObject, ObservableObject {
         vlcUsesSampleBuffer = sb
         container.usingSampleBuffer = sb
         if sb {
-            frameSink?.flush(removeImage: true)
+            frameSink?.beginNewPlayer()
             ensureVLCPiP()
         } else {
             p.drawable = container.vlcView
@@ -479,7 +479,8 @@ final class PlayerController: NSObject, ObservableObject {
     // MARK: Teardown
     private func teardownEngines() {
         if let r = photoRequest { PhotosLibrary.shared.cancel(r); photoRequest = nil }
-        if let v = vlc { v.delegate = nil; v.stop(); v.drawable = nil }
+        if vlcUsesSampleBuffer { frameSink?.beginNewPlayer() } // drop late frames of the outgoing player
+        if let v = vlc { v.delegate = nil; v.stop(); if !vlcUsesSampleBuffer { v.drawable = nil } }
         vlc = nil
         if let o = avTimeObs { av?.removeTimeObserver(o) }
         avTimeObs = nil
@@ -1049,18 +1050,22 @@ extension PlayerController: AVPictureInPictureControllerDelegate {
 
 // MARK: VLC Picture in Picture playback controls (sample-buffer content source)
 extension PlayerController: AVPictureInPictureSampleBufferPlaybackDelegate {
-    func pictureInPictureController(_ c: AVPictureInPictureController, setPlaying playing: Bool) {
-        playing ? play() : pause()
-    }
-    func pictureInPictureControllerTimeRangeForPlayback(_ c: AVPictureInPictureController) -> CMTimeRange {
-        Self.pipTimeRange(position: position, duration: duration)
-    }
-    func pictureInPictureControllerIsPlaybackPaused(_ c: AVPictureInPictureController) -> Bool { !isPlaying }
+    func pictureInPictureController(_ c: AVPictureInPictureController, setPlaying playing: Bool) { pipSetPlaying(playing) }
+    func pictureInPictureControllerTimeRangeForPlayback(_ c: AVPictureInPictureController) -> CMTimeRange { pipTimeRange() }
+    func pictureInPictureControllerIsPlaybackPaused(_ c: AVPictureInPictureController) -> Bool { pipIsPaused }
     func pictureInPictureController(_ c: AVPictureInPictureController, didTransitionToRenderSize newRenderSize: CMVideoDimensions) {}
     func pictureInPictureController(_ c: AVPictureInPictureController, skipByInterval skipInterval: CMTime, completion completionHandler: @escaping () -> Void) {
-        let s = CMTimeGetSeconds(skipInterval)
-        if s.isFinite { skip(s) }
+        pipSkip(skipInterval)
         completionHandler()
+    }
+
+    // The PiP window's play/pause, progress and ±skip buttons drive the VLC player through these.
+    func pipSetPlaying(_ playing: Bool) { playing ? play() : pause() }
+    var pipIsPaused: Bool { !isPlaying }
+    func pipTimeRange() -> CMTimeRange { Self.pipTimeRange(position: position, duration: duration) }
+    func pipSkip(_ interval: CMTime) {
+        let s = CMTimeGetSeconds(interval)
+        if s.isFinite { skip(s) }
     }
     func pictureInPictureControllerShouldProhibitBackgroundAudioPlayback(_ c: AVPictureInPictureController) -> Bool { false }
 

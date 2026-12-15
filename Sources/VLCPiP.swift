@@ -61,77 +61,56 @@ enum VLCVideoCallbacks {
     }
 }
 
-private func sinkFrom(_ p: UnsafeMutableRawPointer?) -> VLCFrameSink? {
+private func ctxFrom(_ p: UnsafeMutableRawPointer?) -> VoutContext? {
     guard let p else { return nil }
-    return Unmanaged<VLCFrameSink>.fromOpaque(p).takeUnretainedValue()
+    return Unmanaged<VoutContext>.fromOpaque(p).takeUnretainedValue()
 }
+// The opaque pointer starts as the (shared) sink; the format callback swaps it for a per-video-output context,
+// so two outputs (an old player shutting down while the next item starts) never share buffers.
 private let vmemFormat: VmemFormatCB = { opaque, chroma, width, height, pitches, lines in
-    guard let opaque, let sink = sinkFrom(opaque.pointee), let chroma, let width, let height, let pitches, let lines else { return 0 }
-    return sink.setup(chroma: chroma, width: width, height: height, pitches: pitches, lines: lines)
+    guard let opaque, let raw = opaque.pointee, let chroma, let width, let height, let pitches, let lines else { return 0 }
+    let sink = Unmanaged<VLCFrameSink>.fromOpaque(raw).takeUnretainedValue()
+    guard let ctx = VoutContext.make(sink: sink, chroma: chroma, width: width, height: height, pitches: pitches, lines: lines) else { return 0 }
+    opaque.pointee = Unmanaged.passRetained(ctx).toOpaque()
+    return 1
 }
-private let vmemCleanup: VmemCleanupCB = { opaque in sinkFrom(opaque)?.cleanup() }
+private let vmemCleanup: VmemCleanupCB = { opaque in
+    guard let opaque else { return }
+    Unmanaged<VoutContext>.fromOpaque(opaque).takeRetainedValue().close()
+}
 private let vmemLock: VmemLockCB = { opaque, planes in
-    guard let sink = sinkFrom(opaque), let planes else { return nil }
-    return sink.lock(planes)
+    guard let ctx = ctxFrom(opaque), let planes else { return nil }
+    return ctx.lock(planes)
 }
-private let vmemUnlock: VmemUnlockCB = { opaque, picture, _ in sinkFrom(opaque)?.unlock(picture) }
-private let vmemDisplay: VmemDisplayCB = { opaque, picture in sinkFrom(opaque)?.display(picture) }
+private let vmemUnlock: VmemUnlockCB = { opaque, picture, _ in ctxFrom(opaque)?.unlock(picture) }
+private let vmemDisplay: VmemDisplayCB = { opaque, picture in ctxFrom(opaque)?.display(picture) }
 
-/// Receives VLC's decoded frames (on VLC's video output thread) and feeds the sample-buffer layer.
-/// One sink per player screen. It is intentionally never deallocated (it is retained once for libvlc) because a
-/// VLC video output can outlive the Swift player object for a moment while it shuts down; `shutdown()` drops the
-/// heavy resources.
-final class VLCFrameSink {
+/// One VLC video output's buffers (created by the format callback, freed by the cleanup callback).
+final class VoutContext {
+    let sink: VLCFrameSink
+    let generation: Int
     private let lockObj = NSLock()
-    private weak var layer: AVSampleBufferDisplayLayer?
-    private let renderer: AVSampleBufferVideoRenderer
     private var pool: CVPixelBufferPool?
-    private var width = 0, height = 0
-    private var planeCount = 2
-    private var pitch = [Int](repeating: 0, count: 2)
-    private var planeLines = [Int](repeating: 0, count: 2)
-    private var scratch: [UnsafeMutableRawPointer] = []
-    /// Buffers handed to VLC by lock(), addressed by a small slot number (the "picture" VLC gives back to display()).
+    private let width: Int, height: Int
+    private let pitch: [Int]
+    private var scratch: [UnsafeMutableRawPointer]
     private var slots = [CVPixelBuffer?](repeating: nil, count: 8)
     private var nextSlot = 0
-    private var dead = false
-    private(set) var latest: CVPixelBuffer?
-    private var _frames = 0
-    /// Frames enqueued on the layer since creation (used by the watchdog and the UI-test diagnostics).
-    var framesDisplayed: Int { lockObj.lock(); defer { lockObj.unlock() }; return _frames }
-    /// When false, frames are decoded but not enqueued (app in background without PiP).
-    var enqueueEnabled = true
-    /// Called on the main thread with the picture size when VLC (re)configures its video output.
-    var onFormat: ((CGSize) -> Void)?
 
-    private(set) lazy var opaquePointer: UnsafeMutableRawPointer = Unmanaged.passRetained(self).toOpaque()
-
-    init(layer: AVSampleBufferDisplayLayer) {
-        self.layer = layer
-        self.renderer = layer.sampleBufferRenderer
+    private init(sink: VLCFrameSink, pool: CVPixelBufferPool?, width: Int, height: Int, pitch: [Int], lines: [Int]) {
+        self.sink = sink
+        self.generation = sink.generation
+        self.pool = pool
+        self.width = width; self.height = height
+        self.pitch = pitch
+        // Fallback memory VLC can always write into (used only if a pool buffer can't be had).
+        scratch = [malloc(max(1, pitch[0] * lines[0]))!, malloc(max(1, pitch[1] * lines[1]))!]
     }
 
-    func shutdown() {
-        lockObj.lock()
-        dead = true
-        latest = nil
-        slots = [CVPixelBuffer?](repeating: nil, count: slots.count)
-        lockObj.unlock()
-    }
-
-    /// Clears the picture (new file) or recovers a renderer that iOS interrupted in the background.
-    func flush(removeImage: Bool) {
-        if removeImage { renderer.flush(removingDisplayedImage: true, completionHandler: nil) } else { renderer.flush() }
-    }
-    func recoverIfNeeded() {
-        if renderer.status == .failed || renderer.requiresFlushToResumeDecoding { renderer.flush() }
-    }
-
-    // MARK: vmem callbacks (VLC video output thread)
-    fileprivate func setup(chroma: UnsafeMutablePointer<CChar>, width w: UnsafeMutablePointer<UInt32>, height h: UnsafeMutablePointer<UInt32>,
-                           pitches: UnsafeMutablePointer<UInt32>, lines: UnsafeMutablePointer<UInt32>) -> UInt32 {
+    static func make(sink: VLCFrameSink, chroma: UnsafeMutablePointer<CChar>, width w: UnsafeMutablePointer<UInt32>, height h: UnsafeMutablePointer<UInt32>,
+                     pitches: UnsafeMutablePointer<UInt32>, lines: UnsafeMutablePointer<UInt32>) -> VoutContext? {
         let W = Int(w.pointee), H = Int(h.pointee)
-        guard W > 0, H > 0 else { return 0 }
+        guard W > 0, H > 0 else { return nil }
         // NV12: what VideoToolbox decodes to, and what AVSampleBufferDisplayLayer shows natively ('420v').
         let fourcc: [CChar] = [0x4E, 0x56, 0x31, 0x32] // "NV12"
         for i in 0..<4 { chroma[i] = fourcc[i] }
@@ -142,62 +121,54 @@ final class VLCFrameSink {
             kCVPixelBufferIOSurfacePropertiesKey as String: [String: Any](),
             kCVPixelBufferMetalCompatibilityKey as String: true,
         ]
-        var newPool: CVPixelBufferPool?
-        CVPixelBufferPoolCreate(kCFAllocatorDefault, [kCVPixelBufferPoolMinimumBufferCountKey as String: 4] as CFDictionary, attrs as CFDictionary, &newPool)
-        var p0 = W, p1 = W, l0 = H, l1 = (H + 1) / 2
-        if let newPool {
+        var pool: CVPixelBufferPool?
+        CVPixelBufferPoolCreate(kCFAllocatorDefault, [kCVPixelBufferPoolMinimumBufferCountKey as String: 4] as CFDictionary, attrs as CFDictionary, &pool)
+        var p0 = W, p1 = W + (W & 1), l0 = H, l1 = (H + 1) / 2
+        if let pool {
             var probe: CVPixelBuffer?
-            CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, newPool, &probe)
+            CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &probe)
             if let probe, CVPixelBufferGetPlaneCount(probe) == 2 {
                 p0 = CVPixelBufferGetBytesPerRowOfPlane(probe, 0); l0 = CVPixelBufferGetHeightOfPlane(probe, 0)
                 p1 = CVPixelBufferGetBytesPerRowOfPlane(probe, 1); l1 = CVPixelBufferGetHeightOfPlane(probe, 1)
             }
         }
+        for i in 0..<5 { pitches[i] = 0; lines[i] = 0 }
         pitches[0] = UInt32(p0); lines[0] = UInt32(l0)
         pitches[1] = UInt32(p1); lines[1] = UInt32(l1)
-        lockObj.lock()
-        freeScratch()
-        // Fallback memory VLC can always write into (used only if a pool buffer can't be had).
-        scratch = [malloc(p0 * l0)!, malloc(p1 * l1)!]
-        pool = newPool
-        width = W; height = H
-        pitch = [p0, p1]; planeLines = [l0, l1]
-        slots = [CVPixelBuffer?](repeating: nil, count: slots.count)
-        lockObj.unlock()
-        let size = CGSize(width: W, height: H)
-        DispatchQueue.main.async { [weak self] in self?.onFormat?(size) }
-        return 4
+        let ctx = VoutContext(sink: sink, pool: pool, width: W, height: H, pitch: [p0, p1], lines: [l0, l1])
+        sink.formatChanged(CGSize(width: W, height: H))
+        return ctx
     }
 
-    fileprivate func cleanup() {
+    func close() {
         lockObj.lock()
-        freeScratch()
+        scratch.forEach { free($0) }; scratch = []
         pool = nil
         slots = [CVPixelBuffer?](repeating: nil, count: slots.count)
         lockObj.unlock()
     }
 
-    private func freeScratch() { scratch.forEach { free($0) }; scratch = [] }
-
-    fileprivate func lock(_ planes: UnsafeMutablePointer<UnsafeMutableRawPointer?>) -> UnsafeMutableRawPointer? {
+    func lock(_ planes: UnsafeMutablePointer<UnsafeMutableRawPointer?>) -> UnsafeMutableRawPointer? {
         lockObj.lock(); defer { lockObj.unlock() }
         var pb: CVPixelBuffer?
-        if !dead, let pool { CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &pb) }
+        if sink.isAlive, let pool { CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &pb) }
         if let pb, CVPixelBufferGetPlaneCount(pb) == 2,
            CVPixelBufferGetBytesPerRowOfPlane(pb, 0) == pitch[0], CVPixelBufferGetBytesPerRowOfPlane(pb, 1) == pitch[1],
-           CVPixelBufferLockBaseAddress(pb, []) == kCVReturnSuccess,
-           let b0 = CVPixelBufferGetBaseAddressOfPlane(pb, 0), let b1 = CVPixelBufferGetBaseAddressOfPlane(pb, 1) {
-            planes[0] = b0; planes[1] = b1
-            let slot = nextSlot
-            nextSlot = (nextSlot + 1) % slots.count
-            slots[slot] = pb
-            return UnsafeMutableRawPointer(bitPattern: slot + 1)
+           CVPixelBufferLockBaseAddress(pb, []) == kCVReturnSuccess {
+            if let b0 = CVPixelBufferGetBaseAddressOfPlane(pb, 0), let b1 = CVPixelBufferGetBaseAddressOfPlane(pb, 1) {
+                planes[0] = b0; planes[1] = b1
+                let slot = nextSlot
+                nextSlot = (nextSlot + 1) % slots.count
+                slots[slot] = pb
+                return UnsafeMutableRawPointer(bitPattern: slot + 1)
+            }
+            CVPixelBufferUnlockBaseAddress(pb, [])
         }
         if scratch.count == 2 { planes[0] = scratch[0]; planes[1] = scratch[1] }
         return nil
     }
 
-    fileprivate func unlock(_ picture: UnsafeMutableRawPointer?) {
+    func unlock(_ picture: UnsafeMutableRawPointer?) {
         guard let picture else { return }
         let slot = Int(bitPattern: picture) - 1
         lockObj.lock()
@@ -206,22 +177,84 @@ final class VLCFrameSink {
         if let pb { CVPixelBufferUnlockBaseAddress(pb, []) }
     }
 
-    fileprivate func display(_ picture: UnsafeMutableRawPointer?) {
+    func display(_ picture: UnsafeMutableRawPointer?) {
         guard let picture else { return }
         let slot = Int(bitPattern: picture) - 1
         lockObj.lock()
-        guard slots.indices.contains(slot), let pb = slots[slot], !dead else { lockObj.unlock(); return }
+        guard slots.indices.contains(slot), let pb = slots[slot] else { lockObj.unlock(); return }
         slots[slot] = nil
-        latest = pb
-        let h = height
         lockObj.unlock()
-        guard enqueueEnabled else { return }
-        tagColor(pb, height: h)
-        guard let sb = Self.sampleBuffer(pb) else { return }
+        // A video output of a previous file that is still shutting down: don't show its frames.
+        guard generation == sink.generation else { return }
+        sink.show(pb, height: height)
+    }
+}
+
+/// Receives VLC's decoded frames (on VLC's video output thread) and feeds the sample-buffer layer.
+/// One sink per player screen. It is intentionally never deallocated (it is retained once for libvlc) because a
+/// VLC video output can outlive the Swift player object for a moment while it shuts down; `shutdown()` drops the
+/// heavy resources.
+final class VLCFrameSink {
+    private let lockObj = NSLock()
+    private let renderer: AVSampleBufferVideoRenderer
+    private var dead = false
+    private var _generation = 0
+    private var _latest: CVPixelBuffer?
+    private var _frames = 0
+    /// Frames enqueued on the layer since creation (used by the watchdog and the UI-test diagnostics).
+    var framesDisplayed: Int { lockObj.lock(); defer { lockObj.unlock() }; return _frames }
+    var generation: Int { lockObj.lock(); defer { lockObj.unlock() }; return _generation }
+    var isAlive: Bool { lockObj.lock(); defer { lockObj.unlock() }; return !dead }
+    /// Called on the main thread with the picture size when VLC (re)configures its video output.
+    var onFormat: ((CGSize) -> Void)?
+
+    private(set) lazy var opaquePointer: UnsafeMutableRawPointer = Unmanaged.passRetained(self).toOpaque()
+
+    init(layer: AVSampleBufferDisplayLayer) {
+        self.renderer = layer.sampleBufferRenderer
+    }
+
+    /// A new file is starting: frames from older video outputs are ignored from now on.
+    func beginNewPlayer() {
+        lockObj.lock(); _generation += 1; _latest = nil; lockObj.unlock()
+        renderer.flush(removingDisplayedImage: true, completionHandler: nil)
+    }
+
+    func shutdown() {
+        lockObj.lock(); dead = true; _latest = nil; _generation += 1; lockObj.unlock()
+    }
+
+    /// Recovers a renderer that iOS interrupted while the app was in the background.
+    func recoverIfNeeded() {
         if renderer.status == .failed || renderer.requiresFlushToResumeDecoding { renderer.flush() }
-        guard renderer.isReadyForMoreMediaData else { return }
-        renderer.enqueue(sb)
-        lockObj.lock(); _frames += 1; lockObj.unlock()
+    }
+
+    fileprivate func formatChanged(_ size: CGSize) {
+        DispatchQueue.main.async { [weak self] in self?.onFormat?(size) }
+    }
+
+    /// Frames are handed to AVFoundation on our own queue so VLC's video thread never waits on it
+    /// (VLC's stop() joins that thread from the main thread).
+    private let enqueueQueue = DispatchQueue(label: "vplayer.vlc.pip.enqueue", qos: .userInteractive)
+    private var pending = 0
+
+    /// VLC video output thread: show one decoded frame.
+    fileprivate func show(_ pb: CVPixelBuffer, height: Int) {
+        lockObj.lock()
+        guard !dead, pending < 3 else { lockObj.unlock(); return } // drop if AVFoundation is behind
+        pending += 1
+        let gen = _generation
+        lockObj.unlock()
+        enqueueQueue.async { [self] in
+            defer { lockObj.lock(); pending -= 1; lockObj.unlock() }
+            guard isAlive, generation == gen else { return }
+            tagColor(pb, height: height)
+            guard let sb = Self.sampleBuffer(pb) else { return }
+            if renderer.status == .failed || renderer.requiresFlushToResumeDecoding { renderer.flush() }
+            guard renderer.isReadyForMoreMediaData else { return }
+            renderer.enqueue(sb)
+            lockObj.lock(); _frames += 1; _latest = pb; lockObj.unlock()
+        }
     }
 
     private func tagColor(_ pb: CVPixelBuffer, height: Int) {
@@ -248,7 +281,7 @@ final class VLCFrameSink {
 
     /// The last frame shown, as an image (screenshots).
     func snapshot() -> UIImage? {
-        lockObj.lock(); let pb = latest; lockObj.unlock()
+        lockObj.lock(); let pb = _latest; lockObj.unlock()
         guard let pb else { return nil }
         let ci = CIImage(cvPixelBuffer: pb)
         guard let cg = CIContext().createCGImage(ci, from: ci.extent) else { return nil }
