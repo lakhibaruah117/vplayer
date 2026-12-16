@@ -100,7 +100,32 @@ enum TestSupport {
                 lib.createPlaylist("Audit Mix", with: ["portrait.mp4", "landscape_wide.mp4", "song.mp3"].map { audit.appendingPathComponent($0) })
             }
         }
+        if ProcessInfo.processInfo.arguments.contains("-flowSeed") {
+            // Player flow tests: two 45 s MP4s, a 45 s MKV and a long MOV, named so a Name sort gives a fixed queue.
+            let flow = Paths.ensure(Paths.documents.appendingPathComponent("Flow", isDirectory: true))
+            for (n, e, dst) in [("bgtest", "mp4", "a_clip.mp4"), ("bgtest", "mp4", "b_clip.mp4"), ("bgtest", "mkv", "c_clip.mkv"), ("long", "mov", "d_clip.mov")] {
+                if let src = Bundle.main.url(forResource: n, withExtension: e) {
+                    let d = flow.appendingPathComponent(dst)
+                    if !fm.fileExists(atPath: d.path) { try? fm.copyItem(at: src, to: d) }
+                }
+            }
+        }
+        if ProcessInfo.processInfo.arguments.contains("-linkSeed") {
+            // A video OUTSIDE the app's own folders, linked in place like a file picked from Files
+            // (for Sources › Linked Files and "Remove from VPlayer").
+            let outside = Paths.ensure(fm.urls(for: .cachesDirectory, in: .userDomainMask)[0].appendingPathComponent("LinkTest", isDirectory: true))
+            if let src = Bundle.main.url(forResource: "sample", withExtension: "mp4") {
+                let dst = outside.appendingPathComponent("linked_sample.mp4")
+                if !fm.fileExists(atPath: dst.path) { try? fm.copyItem(at: src, to: dst) }
+                _ = LibraryStore.shared.linkFiles([dst])
+            }
+        }
         LibraryStore.shared.refresh()
+    }
+    /// UI tests: does the linked test file still exist on disk (Remove from VPlayer must keep it)?
+    static var linkSeedFileExists: Bool {
+        let u = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0].appendingPathComponent("LinkTest/linked_sample.mp4")
+        return FileManager.default.fileExists(atPath: u.path)
     }
 }
 
@@ -175,6 +200,7 @@ struct RootView: View {
             }
         }
         .animation(.spring(response: 0.35, dampingFraction: 0.85), value: presenter.minimized)
+        .onAppear { TestProbe.installIfNeeded() }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
             LibraryStore.shared.refresh()
             PhotosLibrary.shared.refreshStatus()

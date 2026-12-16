@@ -132,7 +132,14 @@ final class LibraryTests: XCTestCase {
         lib.move([dir.appendingPathComponent("a.mp4")], to: sub)
         c = lib.contents(of: dir)
         XCTAssertTrue(c.files.isEmpty)
+        // videoCount reads the library scan (same numbers All Videos shows); the scan runs in the background,
+        // so wait for it before asserting (the old test asserted before the scan finished).
+        let scanned = expectation(description: "scan after move")
+        lib.refresh { scanned.fulfill() }
+        wait(for: [scanned], timeout: 10)
         XCTAssertEqual(lib.videoCount(in: dir), 1)
+        XCTAssertEqual(lib.videoCount(in: sub), 1)
+        XCTAssertEqual(lib.videoCountOnDisk(in: dir), 1)
         let item = MediaItem(url: sub.appendingPathComponent("a.mp4"))
         lib.rename(item, to: "Better Name")
         XCTAssertTrue(FileManager.default.fileExists(atPath: sub.appendingPathComponent("Better Name.mp4").path))

@@ -99,7 +99,7 @@ struct MediaActions: View {
         if item.url.isFileURL {
             let isLinkedFile = library.linkedFileEntries.contains { library.url(for: $0)?.standardizedFileURL == item.url.standardizedFileURL }
             if !isLinkedFile { Button { renaming = item } label: { Label("Rename", systemImage: "pencil") } }
-            if item.url.path.hasPrefix(Paths.documents.path) { Button { moving = [item.url] } label: { Label("Move to folder", systemImage: "folder") } }
+            if Paths.norm(item.url.path).hasPrefix(Paths.norm(Paths.documents.path) + "/") { Button { moving = [item.url] } label: { Label("Move to folder", systemImage: "folder") } }
             ShareLink(item: item.url) { Label("Share", systemImage: "square.and.arrow.up") }
             if isLinkedFile {
                 Button { library.delete([item.url]) } label: { Label("Remove from VPlayer (keeps the file)", systemImage: "minus.circle") }
@@ -317,6 +317,7 @@ struct LibraryView: View {
                 }
                 SortPickerItems()
                 Button { newFolder = true } label: { Label("New folder", systemImage: "folder.badge.plus") }
+                    .accessibilityIdentifier("newFolderMenuItem")
                 Button { library.refreshAll() } label: { Label("Refresh library", systemImage: "arrow.clockwise") }
                     .accessibilityIdentifier("refreshLibrary")
             } label: { Image(systemName: "line.3.horizontal.decrease.circle") }
@@ -528,6 +529,7 @@ struct FolderBrowserView: View {
                     VStack(spacing: 8) {
                         ForEach(c.folders) { f in
                             NavigationLink(value: f) { FolderRow(url: f.url) }
+                                .accessibilityIdentifier("folder_\(f.name)")
                                 .contextMenu {
                                     Button { renamingFolder = f; renameText = f.name } label: { Label("Rename", systemImage: "pencil") }
                                     Button(role: .destructive) { library.delete([f.url]) } label: { Label("Delete folder", systemImage: "trash") }
@@ -554,12 +556,14 @@ struct FolderBrowserView: View {
         .toolbar {
             ToolbarItemGroup(placement: .topBarTrailing) {
                 Button(selecting ? "Done" : "Select") { selecting.toggle(); selection = [] }
+                    .accessibilityIdentifier("folderSelect")
                 Menu {
                     Picker("View", selection: $settings.gridMode) { Text("Grid").tag(true); Text("List").tag(false) }
                     SortPickerItems()
-                    if dir.path.hasPrefix(Paths.documents.path) { Button { newFolder = true } label: { Label("New folder", systemImage: "folder.badge.plus") } }
+                    if dir.path.hasPrefix(Paths.documents.path) { Button { newFolder = true } label: { Label("New folder", systemImage: "folder.badge.plus") }.accessibilityIdentifier("newFolderMenuItem") }
                     Button { library.refreshAll() } label: { Label("Refresh", systemImage: "arrow.clockwise") }
                 } label: { Image(systemName: "ellipsis.circle") }
+                    .accessibilityIdentifier("folderOptions")
             }
         }
         .safeAreaInset(edge: .bottom) {
@@ -597,6 +601,7 @@ struct FolderPicker: View {
                 } label: {
                     Label(u == Paths.documents ? "Library (top level)" : u.path.replacingOccurrences(of: Paths.documents.path + "/", with: ""), systemImage: "folder")
                 }
+                .accessibilityIdentifier("moveDest_" + (u == Paths.documents ? "Library" : u.lastPathComponent))
             }
             .navigationTitle("Move to").navigationBarTitleDisplayMode(.inline)
             .toolbar { Button("Cancel") { dismiss() } }

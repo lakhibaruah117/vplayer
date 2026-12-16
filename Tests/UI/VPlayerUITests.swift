@@ -1,36 +1,9 @@
 import XCTest
 
-final class VPlayerUITests: XCTestCase {
-    var app: XCUIApplication!
+final class VPlayerUITests: VPUITestCase {
 
-    override func setUp() {
-        continueAfterFailure = false
-        app = XCUIApplication()
-        app.launchArguments = ["-uitest", "-reset"]
-        // Register before launch so a permission alert shown at startup is handled too.
-        addUIInterruptionMonitor(withDescription: "alerts") { a in
-            for b in ["Allow", "OK", "Allow Full Access", "Allow While Using App"] where a.buttons[b].exists { a.buttons[b].tap(); return true }
-            return false
-        }
-        app.launch()
-    }
 
-    func shot(_ name: String) {
-        let s = XCUIScreen.main.screenshot()
-        let a = XCTAttachment(screenshot: s)
-        a.name = name; a.lifetime = .keepAlways
-        add(a)
-        if let dir = ProcessInfo.processInfo.environment["SCREENSHOT_DIR"], !dir.isEmpty {
-            try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
-            try? s.pngRepresentation.write(to: URL(fileURLWithPath: dir).appendingPathComponent("\(name).png"))
-        }
-    }
 
-    func tab(_ label: String) {
-        let b = app.tabBars.buttons[label]
-        XCTAssertTrue(b.waitForExistence(timeout: 10), "tab \(label) missing")
-        b.tap()
-    }
 
     func openSamples() {
         tab("Library")
@@ -183,16 +156,6 @@ final class VPlayerUITests: XCTestCase {
     }
 
     // MARK: Layout audit — screenshots of every screen with portrait / landscape / audio / UUID-named media
-    func tapIf(_ e: XCUIElement, _ t: TimeInterval = 5) -> Bool {
-        guard e.waitForExistence(timeout: t) else { return false }
-        if e.isHittable { e.tap(); return true }
-        return false
-    }
-    func back() {
-        let b = app.navigationBars.buttons.element(boundBy: 0)
-        if b.exists && b.isHittable { b.tap() }
-        sleep(1)
-    }
 
     func testLayoutAuditScreens() {
         continueAfterFailure = true
@@ -264,23 +227,6 @@ final class VPlayerUITests: XCTestCase {
     }
 
     // MARK: Background → foreground keeps the picture (bug: only audio after returning to the app)
-    private func diagValue(_ d: String, _ key: String) -> String {
-        d.split(separator: ";").first(where: { $0.hasPrefix(key + "=") }).map { String($0.dropFirst(key.count + 1)) } ?? ""
-    }
-    private func readDiag() -> String {
-        let e = app.staticTexts["videoDiag"]
-        return e.waitForExistence(timeout: 5) ? e.label : ""
-    }
-    /// Polls the diagnostics readout until `cond` holds or the deadline passes; returns the last readout.
-    private func waitDiag(timeout: TimeInterval = 20, _ cond: (String) -> Bool) -> String {
-        let end = Date().addingTimeInterval(timeout)
-        var d = readDiag()
-        while !cond(d) && Date() < end {
-            Thread.sleep(forTimeInterval: 0.5)
-            d = readDiag()
-        }
-        return d
-    }
 
     private func backgroundRoundTrip(file: String, engine: String) {
         app.terminate()
@@ -326,10 +272,6 @@ final class VPlayerUITests: XCTestCase {
     }
 
     // MARK: Controls auto-hide (YouTube-style), one control set in fullscreen
-    private func waitGone(_ e: XCUIElement, _ t: TimeInterval) -> Bool {
-        let exp = XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == false"), object: e)
-        return XCTWaiter().wait(for: [exp], timeout: t) == .completed
-    }
     private func tapBareVideo(fullscreen: Bool) {
         app.windows.firstMatch.coordinate(withNormalizedOffset: fullscreen ? CGVector(dx: 0.3, dy: 0.35) : CGVector(dx: 0.12, dy: 0.2)).tap()
     }
@@ -362,8 +304,9 @@ final class VPlayerUITests: XCTestCase {
         let fs = app.buttons["fullscreenButton"]
         XCTAssertTrue(fs.waitForExistence(timeout: 4))
         fs.tap()
-        sleep(2)
-        if !overlayPlay.exists { tapBareVideo(fullscreen: true) }
+        // The controls stay up after the fullscreen tap (kick); only tap the video if they really faded,
+        // otherwise the tap would toggle them OFF (that race failed this test on the slow CI simulator).
+        if !app.buttons["exitFullscreenButton"].waitForExistence(timeout: 6) { tapBareVideo(fullscreen: true) }
         XCTAssertTrue(overlayPlay.waitForExistence(timeout: 4), "no controls in fullscreen")
         XCTAssertFalse(bottomPlay.exists, "duplicate bottom control row in fullscreen")
         XCTAssertEqual(app.buttons.matching(identifier: "playerPlayPause").count, 1, "more than one play button")
@@ -499,27 +442,6 @@ final class VPlayerUITests: XCTestCase {
     }
 
     // MARK: Regression: buttons dead / no PiP / black screen after fullscreen or minimise (main-thread layout loop)
-    private func waitLabel(_ e: XCUIElement, _ label: String, timeout: TimeInterval = 4) -> Bool {
-        let exp = XCTNSPredicateExpectation(predicate: NSPredicate(format: "label == %@", label), object: e)
-        return XCTWaiter().wait(for: [exp], timeout: timeout) == .completed
-    }
-    /// The app answers within a few seconds and its 0.5 s diagnostics timer keeps running (main thread alive).
-    private func assertMainThreadAlive(_ context: String, file: StaticString = #filePath, line: UInt = #line) {
-        let start = Date()
-        let d0 = readDiag()
-        XCTAssertLessThan(Date().timeIntervalSince(start), 15, "UI query took too long (\(context)): app frozen?", file: file, line: line)
-        XCTAssertFalse(d0.isEmpty, "no diagnostics readout (\(context))", file: file, line: line)
-    }
-    private func assertPlayPauseResponds(_ context: String, file: StaticString = #filePath, line: UInt = #line) {
-        let b = app.buttons["bottomPlayPause"]
-        XCTAssertTrue(b.waitForExistence(timeout: 8), "bottom play/pause missing (\(context))", file: file, line: line)
-        let before = b.label
-        let expected = before == "Pause" ? "Play" : "Pause"
-        b.tap()
-        XCTAssertTrue(waitLabel(b, expected), "play/pause did not respond (\(context)): still \(b.label)", file: file, line: line)
-        b.tap()
-        XCTAssertTrue(waitLabel(b, before), "play/pause did not respond to the second tap (\(context))", file: file, line: line)
-    }
 
     func testLongVideoResumeThenButtonsFullscreenMinimiseBackground() {
         app.terminate()

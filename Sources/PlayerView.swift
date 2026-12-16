@@ -306,7 +306,10 @@ struct PlayerView: View {
             let fullscreen = !minimized && (landscape || portraitFullscreen)
             Group {
                 if minimized { miniBar }
-                else if fullscreen { videoBox(embedded: false).ignoresSafeArea().background(Color.black.ignoresSafeArea()) }
+                // Portrait fullscreen (portrait videos) is only ~400 pt wide: compact controls so nothing is pushed
+                // off screen (the 478 pt control row used to widen the whole overlay past the screen edge,
+                // leaving close / exit-fullscreen unreachable).
+                else if fullscreen { videoBox(embedded: false, compact: geo.size.width < 600, safe: geo.safeAreaInsets).ignoresSafeArea().background(Color.black.ignoresSafeArea()) }
                 else { portraitLayout(geo) }
             }
             // Fullscreen with the controls faded out: no status bar, home indicator auto-hides (YouTube-style).
@@ -320,14 +323,20 @@ struct PlayerView: View {
         .onDisappear { c.close(); UIApplication.shared.isIdleTimerDisabled = false; if Orientation.isLandscape { Orientation.set(landscape: false) } else { Orientation.unlock() } }
         .onChange(of: c.index) { _, _ in scrub.setURL(c.currentURL) }
         .onChange(of: minimized) { _, m in if m { portraitFullscreen = false; if Orientation.isLandscape { Orientation.set(landscape: false) } } }
-        .sheet(isPresented: $showTracks) { TracksSheet(c: c, showSubImporter: $showSubImporter).presentationDetents([.medium, .large]) }
-        .sheet(isPresented: $showQueue) { NavigationStack { UpNextList(c: c).navigationTitle("Up next").navigationBarTitleDisplayMode(.inline) }.presentationDetents([.medium, .large]) }
-        .sheet(isPresented: $showSettings) {
-            PlayerSettingsSheet(c: c, showTracks: $showTracks, onAddToPlaylist: { addCurrentToPlaylist() }).presentationDetents([.medium, .large])
+        // Each presentation lives on its own host view. Stacked on one view, the trailing .fileImporter
+        // kept the settings / tracks sheets from ever appearing (the gear button did nothing).
+        .background { Color.clear.sheet(isPresented: $showTracks) { TracksSheet(c: c, showSubImporter: $showSubImporter).presentationDetents([.medium, .large]) } }
+        .background { Color.clear.sheet(isPresented: $showQueue) { NavigationStack { UpNextList(c: c).navigationTitle("Up next").navigationBarTitleDisplayMode(.inline) }.presentationDetents([.medium, .large]) } }
+        .background {
+            Color.clear.sheet(isPresented: $showSettings) {
+                PlayerSettingsSheet(c: c, showTracks: $showTracks, onAddToPlaylist: { addCurrentToPlaylist() }).presentationDetents([.medium, .large])
+            }
         }
-        .playlistPicker($addRequest)
-        .fileImporter(isPresented: $showSubImporter, allowedContentTypes: [.item]) { r in
-            if case .success(let u) = r { c.addExternalSubtitle(u) }
+        .background { Color.clear.playlistPicker($addRequest) }
+        .background {
+            Color.clear.fileImporter(isPresented: $showSubImporter, allowedContentTypes: [.item]) { r in
+                if case .success(let u) = r { c.addExternalSubtitle(u) }
+            }
         }
     }
 
@@ -441,11 +450,14 @@ struct PlayerView: View {
             if v.translation.height < -30 { withAnimation(.spring) { minimized = false } }
             else if v.translation.height > 40 { onClose() }
         })
+        // .contain keeps each button's own identifier (miniPlayPause, miniExpand, miniClose); without it the
+        // container id replaced them all with "miniPlayer".
+        .accessibilityElement(children: .contain)
         .accessibilityIdentifier("miniPlayer")
     }
 
     /// The video with all overlays. `embedded` = portrait top area.
-    private func videoBox(embedded: Bool) -> some View {
+    private func videoBox(embedded: Bool, compact: Bool = false, safe: EdgeInsets = EdgeInsets()) -> some View {
         ZStack {
             Color.black
             VideoSurface(controller: c).accessibilityIdentifier("playerSurface")
@@ -478,7 +490,7 @@ struct PlayerView: View {
                         .background(.black.opacity(0.6), in: Capsule()).padding(.top, 14); Spacer() }.allowsHitTesting(false)
             }
             if locked { lockedOverlay }
-            else if overlay.visible { controlsOverlay(embedded: embedded).transition(.opacity) }
+            else if overlay.visible { controlsOverlay(embedded: embedded, compact: compact, safe: safe).transition(.opacity) }
 
             if let t = c.toast {
                 VStack { Text(t).font(.subheadline.weight(.medium)).padding(.horizontal, 14).padding(.vertical, 8)
@@ -490,13 +502,13 @@ struct PlayerView: View {
         .clipped()
     }
 
-    private func controlsOverlay(embedded: Bool) -> some View {
+    private func controlsOverlay(embedded: Bool, compact: Bool = false, safe: EdgeInsets = EdgeInsets()) -> some View {
         ZStack {
             Color.black.opacity(embedded ? 0.35 : 0.25).allowsHitTesting(false)
             LinearGradient(colors: [.black.opacity(0.6), .clear, .clear, .black.opacity(0.75)], startPoint: .top, endPoint: .bottom)
                 .allowsHitTesting(false)
             VStack(spacing: 0) {
-                topBar(embedded: embedded)
+                topBar(embedded: embedded, compact: compact)
                 Spacer()
                 if let p = scrub.image, scrubbing || seekPreview != nil {
                     Image(uiImage: p).resizable().scaledToFit().frame(height: embedded ? 60 : 100).clipShape(RoundedRectangle(cornerRadius: 6))
@@ -504,21 +516,27 @@ struct PlayerView: View {
                 }
                 seekRow(embedded: embedded)
             }
-            .padding(.horizontal, embedded ? 10 : 20).padding(.vertical, embedded ? 4 : 10)
-            HStack(spacing: embedded ? 36 : 40) {
+            // Fullscreen draws edge to edge, but its buttons stay out of the notch / Dynamic Island / home indicator.
+            .padding(embedded ? EdgeInsets(top: 4, leading: 10, bottom: 4, trailing: 10)
+                              : EdgeInsets(top: max(10, safe.top), leading: max(20, safe.leading), bottom: max(10, safe.bottom), trailing: max(20, safe.trailing)))
+            // Sizes: embedded (portrait top area) / compact fullscreen (portrait videos, ~400 pt) / landscape.
+            let skipDim: CGFloat = embedded ? 46 : (compact ? 54 : 62), skipFont: CGFloat = embedded ? 22 : (compact ? 26 : 30)
+            let playDim: CGFloat = embedded ? 64 : (compact ? 74 : 86), playFont: CGFloat = embedded ? 30 : (compact ? 34 : 40)
+            let edgeDim: CGFloat = compact ? 46 : 54, edgeFont: CGFloat = compact ? 20 : 24
+            HStack(spacing: embedded ? 36 : (compact ? 14 : 40)) {
                 if !embedded {
-                    circleButton("backward.end.fill", size: 24, dim: 54, id: "centerPrev") { c.previous(); kick() }
+                    circleButton("backward.end.fill", size: edgeFont, dim: edgeDim, id: "centerPrev") { c.previous(); kick() }
                         .disabled(!c.hasPrevious && c.position < 5).opacity(!c.hasPrevious && c.position < 5 ? 0.35 : 1)
                 }
-                circleButton("gobackward.\(Int(step))", size: embedded ? 22 : 30, dim: embedded ? 46 : 62, id: "centerBack") { c.skip(-step); flash(left: true); kick() }
+                circleButton("gobackward.\(Int(step))", size: skipFont, dim: skipDim, id: "centerBack") { c.skip(-step); flash(left: true); kick() }
                 Button { c.togglePlay(); kick() } label: {
                     Image(systemName: c.isPlaying ? "pause.fill" : "play.fill")
-                        .font(.system(size: embedded ? 30 : 40, weight: .bold)).foregroundColor(.white)
-                        .frame(width: embedded ? 64 : 86, height: embedded ? 64 : 86).background(.black.opacity(0.45), in: Circle())
+                        .font(.system(size: playFont, weight: .bold)).foregroundColor(.white)
+                        .frame(width: playDim, height: playDim).background(.black.opacity(0.45), in: Circle())
                 }.accessibilityIdentifier("playerPlayPause").accessibilityLabel(c.isPlaying ? "Pause" : "Play")
-                circleButton("goforward.\(Int(step))", size: embedded ? 22 : 30, dim: embedded ? 46 : 62, id: "centerForward") { c.skip(step); flash(left: false); kick() }
+                circleButton("goforward.\(Int(step))", size: skipFont, dim: skipDim, id: "centerForward") { c.skip(step); flash(left: false); kick() }
                 if !embedded {
-                    circleButton("forward.end.fill", size: 24, dim: 54, id: "centerNext") { c.next(); kick() }
+                    circleButton("forward.end.fill", size: edgeFont, dim: edgeDim, id: "centerNext") { c.next(); kick() }
                         .disabled(!c.hasNext).opacity(c.hasNext ? 1 : 0.35)
                 }
             }
@@ -526,19 +544,21 @@ struct PlayerView: View {
                 HStack {
                     VStack(spacing: 16) {
                         sideButton("lock.open.fill", id: "lockButton") { locked = true; overlay.hide() }
-                    }.padding(.leading, 14)
+                    }.padding(.leading, max(14, safe.leading))
                     Spacer()
                     VStack(spacing: 16) {
                         sideButton("camera.fill", id: "screenshotButton") { c.screenshot(); kick() }
                         sideButton("list.bullet", id: "queueButton") { showQueue = true }
-                    }.padding(.trailing, 14)
+                    }.padding(.trailing, max(14, safe.trailing))
                 }
+                // Narrow (portrait) fullscreen: keep the side buttons clear of the centre row.
+                .offset(y: compact ? 130 : 0)
             }
         }
     }
 
-    private func topBar(embedded: Bool) -> some View {
-        HStack(spacing: embedded ? 14 : 18) {
+    private func topBar(embedded: Bool, compact: Bool = false) -> some View {
+        HStack(spacing: embedded ? 14 : (compact ? 11 : 18)) {
             if embedded {
                 Button { withAnimation(.spring) { minimized = true } } label: { Image(systemName: "chevron.down").frame(width: 32, height: 32) }
                     .accessibilityIdentifier("playerMinimizeTop")
@@ -549,6 +569,7 @@ struct PlayerView: View {
                     Text(c.title).font(.headline).lineLimit(1)
                     Text("\(c.engine.rawValue)\(c.playlist.count > 1 ? " · \(c.index + 1)/\(c.playlist.count)" : "")").font(.caption2).foregroundColor(.secondary)
                 }
+                .layoutPriority(-1)   // the title gives way (truncates) before any button is pushed off screen
             }
             Spacer()
             Button { showTracks = true; kick() } label: { Image(systemName: "captions.bubble") }.accessibilityIdentifier("tracksButton")

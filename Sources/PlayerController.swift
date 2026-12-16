@@ -194,6 +194,7 @@ final class PlayerController: NSObject, ObservableObject {
     init(request: PlaybackRequest) {
         self.request = request
         super.init()
+        if TestSupport.isUITest { TestProbe.playerCreated() }
         playlist = request.urls
         index = min(max(0, request.index), max(0, request.urls.count - 1))
         shuffle = request.shuffle
@@ -234,7 +235,12 @@ final class PlayerController: NSObject, ObservableObject {
         if Thread.isMainThread { run() } else { DispatchQueue.main.async(execute: run) }
     }
 
-    deinit { NotificationCenter.default.removeObserver(self); diagTimer?.invalidate() }
+    deinit {
+        NotificationCenter.default.removeObserver(self)
+        diagTimer?.invalidate()
+        removeRemoteTargets()
+        if TestSupport.isUITest { TestProbe.playerDestroyed() }
+    }
 
     // MARK: Loading
     func start() { load(index: index) }
@@ -562,8 +568,16 @@ final class PlayerController: NSObject, ObservableObject {
         if let p = aspectPtr { free(p); aspectPtr = nil }
         if let p = cropPtr { free(p); cropPtr = nil }
         MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
-        let cc = MPRemoteCommandCenter.shared()
-        [cc.playCommand, cc.pauseCommand, cc.togglePlayPauseCommand, cc.nextTrackCommand, cc.previousTrackCommand, cc.changePlaybackPositionCommand, cc.skipForwardCommand, cc.skipBackwardCommand].forEach { $0.removeTarget(nil) }
+        removeRemoteTargets()
+    }
+
+    /// Lock-screen / Control Center targets added by THIS controller. Removing only our own matters: opening a
+    /// new video creates the new controller before the old screen's close(), and the old `removeTarget(nil)`
+    /// wiped the new player's targets too (lock-screen play/pause/next dead after switching videos).
+    private var remoteTargets: [(MPRemoteCommand, Any)] = []
+    private func removeRemoteTargets() {
+        for (cmd, t) in remoteTargets { cmd.removeTarget(t) }
+        remoteTargets.removeAll()
     }
 
     func saveProgress() {
@@ -952,6 +966,11 @@ final class PlayerController: NSObject, ObservableObject {
         }
     }
 
+    /// Shared tail of the UI-test readout: auto-PiP armed, speed, playing, PiP active, queue position.
+    private var extraDiag: String {
+        let auto = activePiP?.canStartPictureInPictureAutomaticallyFromInline == true ? 1 : 0
+        return ";pipsup=\(AVPictureInPictureController.isPictureInPictureSupported() ? 1 : 0);autopip=\(auto);rate=\(String(format: "%g", rate));playing=\(isPlaying ? 1 : 0);pipon=\(pipActive ? 1 : 0);idx=\(index);dur=\(Int(duration))"
+    }
     private func updateDiag() {
         guard !closed else { return }
         let state = UIApplication.shared.applicationState == .active ? "active" : (UIApplication.shared.applicationState == .background ? "bg" : "inactive")
@@ -962,13 +981,13 @@ final class PlayerController: NSObject, ObservableObject {
             }
             let attached = av != nil && container.avLayer.player === av
             let ok = attached && container.avLayer.isReadyForDisplay && !container.avLayer.isHidden
-            videoDiag = "engine=av;app=\(state);video=\(ok ? "ok" : "off");frames=\(avFramesSeen);pos=\(Int(position * 10));hdr=\(hdrDiag)"
+            videoDiag = "engine=av;app=\(state);video=\(ok ? "ok" : "off");frames=\(avFramesSeen);pos=\(Int(position * 10));hdr=\(hdrDiag)" + extraDiag
         } else if let v = vlc {
             let sb = vlcUsesSampleBuffer
             let drawableOK = sb || (v.drawable as? UIView) === container.vlcView
             let frames = sb ? (frameSink?.framesDisplayed ?? 0) : Int(v.media?.statistics.displayedPictures ?? 0)
             let ok = v.hasVideoOut && drawableOK && v.currentVideoTrackIndex != -1 && (!sb || frames > 0)
-            videoDiag = "engine=vlc;render=\(sb ? "sb" : "view");app=\(state);video=\(ok ? "ok" : "off");frames=\(frames);pos=\(Int(position * 10));pip=\(pipPossible ? 1 : 0)"
+            videoDiag = "engine=vlc;render=\(sb ? "sb" : "view");app=\(state);video=\(ok ? "ok" : "off");frames=\(frames);pos=\(Int(position * 10));pip=\(pipPossible ? 1 : 0)" + extraDiag
         } else { videoDiag = "engine=none" }
     }
 
@@ -980,11 +999,14 @@ final class PlayerController: NSObject, ObservableObject {
     // MARK: Now playing / remote
     private func setupRemoteCommands() {
         let cc = MPRemoteCommandCenter.shared()
-        cc.playCommand.addTarget { [weak self] _ in self?.play(); return .success }
-        cc.pauseCommand.addTarget { [weak self] _ in self?.pause(); return .success }
-        cc.togglePlayPauseCommand.addTarget { [weak self] _ in self?.togglePlay(); return .success }
-        cc.nextTrackCommand.addTarget { [weak self] _ in self?.next(); return .success }
-        cc.previousTrackCommand.addTarget { [weak self] _ in self?.previous(); return .success }
+        func add(_ cmd: MPRemoteCommand, _ h: @escaping (MPRemoteCommandEvent) -> MPRemoteCommandHandlerStatus) {
+            remoteTargets.append((cmd, cmd.addTarget(handler: h)))
+        }
+        add(cc.playCommand) { [weak self] _ in self?.play(); return .success }
+        add(cc.pauseCommand) { [weak self] _ in self?.pause(); return .success }
+        add(cc.togglePlayPauseCommand) { [weak self] _ in self?.togglePlay(); return .success }
+        add(cc.nextTrackCommand) { [weak self] _ in self?.next(); return .success }
+        add(cc.previousTrackCommand) { [weak self] _ in self?.previous(); return .success }
         // Next/previous track on lock screen & Control Center (skip buttons would replace them there).
         cc.nextTrackCommand.isEnabled = true
         cc.previousTrackCommand.isEnabled = true
@@ -992,9 +1014,9 @@ final class PlayerController: NSObject, ObservableObject {
         cc.skipBackwardCommand.isEnabled = false
         cc.skipForwardCommand.preferredIntervals = [NSNumber(value: settings.seekStep)]
         cc.skipBackwardCommand.preferredIntervals = [NSNumber(value: settings.seekStep)]
-        cc.skipForwardCommand.addTarget { [weak self] _ in self?.skip(Double(self?.settings.seekStep ?? 10)); return .success }
-        cc.skipBackwardCommand.addTarget { [weak self] _ in self?.skip(-Double(self?.settings.seekStep ?? 10)); return .success }
-        cc.changePlaybackPositionCommand.addTarget { [weak self] e in
+        add(cc.skipForwardCommand) { [weak self] _ in self?.skip(Double(self?.settings.seekStep ?? 10)); return .success }
+        add(cc.skipBackwardCommand) { [weak self] _ in self?.skip(-Double(self?.settings.seekStep ?? 10)); return .success }
+        add(cc.changePlaybackPositionCommand) { [weak self] e in
             if let e = e as? MPChangePlaybackPositionCommandEvent { self?.seek(to: e.positionTime) }
             return .success
         }
@@ -1016,7 +1038,8 @@ final class PlayerController: NSObject, ObservableObject {
 
     func showToast(_ s: String) {
         toast = s
-        DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in if self?.toast == s { self?.toast = nil } }
+        // (UI tests on a slow simulator get longer to read it.)
+        DispatchQueue.main.asyncAfter(deadline: .now() + (TestSupport.isUITest ? 8 : 2)) { [weak self] in if self?.toast == s { self?.toast = nil } }
     }
 }
 
