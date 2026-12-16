@@ -421,7 +421,7 @@ struct PlayerView: View {
             Button { withAnimation(.spring) { minimized = false } } label: { Image(systemName: "chevron.up").font(.body).frame(width: 30, height: 40) }
                 .accessibilityIdentifier("miniExpand")
             Button { c.togglePlay() } label: { Image(systemName: c.isPlaying ? "pause.fill" : "play.fill").font(.title3).frame(width: 40, height: 40) }
-                .accessibilityIdentifier("miniPlayPause")
+                .accessibilityIdentifier("miniPlayPause").accessibilityLabel(c.isPlaying ? "Pause" : "Play")
             Button { c.next() } label: { Image(systemName: "forward.end.fill").font(.body).frame(width: 34, height: 40) }.disabled(!c.hasNext)
             Button { onClose() } label: { Image(systemName: "xmark").font(.body).frame(width: 34, height: 40) }
                 .accessibilityIdentifier("miniClose")
@@ -515,7 +515,7 @@ struct PlayerView: View {
                     Image(systemName: c.isPlaying ? "pause.fill" : "play.fill")
                         .font(.system(size: embedded ? 30 : 40, weight: .bold)).foregroundColor(.white)
                         .frame(width: embedded ? 64 : 86, height: embedded ? 64 : 86).background(.black.opacity(0.45), in: Circle())
-                }.accessibilityIdentifier("playerPlayPause")
+                }.accessibilityIdentifier("playerPlayPause").accessibilityLabel(c.isPlaying ? "Pause" : "Play")
                 circleButton("goforward.\(Int(step))", size: embedded ? 22 : 30, dim: embedded ? 46 : 62, id: "centerForward") { c.skip(step); flash(left: false); kick() }
                 if !embedded {
                     circleButton("forward.end.fill", size: 24, dim: 54, id: "centerNext") { c.next(); kick() }
@@ -613,15 +613,15 @@ struct PlayerView: View {
     private var controlRow: some View {
         HStack(spacing: 0) {
             Spacer()
-            bottomButton("backward.end.fill", id: "prevButton", disabled: !c.hasPrevious && c.position < 5) { c.previous(); kick() }
+            bottomButton("backward.end.fill", id: "prevButton", disabled: !c.hasPrevious && c.position < 5, label: "Previous") { c.previous(); kick() }
             Spacer()
-            bottomButton("gobackward.\(Int(step))", id: "backButton") { c.skip(-step); kick() }
+            bottomButton("gobackward.\(Int(step))", id: "backButton", label: "Back \(Int(step)) seconds") { c.skip(-step); kick() }
             Spacer()
-            bottomButton(c.isPlaying ? "pause.fill" : "play.fill", id: "bottomPlayPause", big: true) { c.togglePlay(); kick() }
+            bottomButton(c.isPlaying ? "pause.fill" : "play.fill", id: "bottomPlayPause", big: true, label: c.isPlaying ? "Pause" : "Play") { c.togglePlay(); kick() }
             Spacer()
-            bottomButton("goforward.\(Int(step))", id: "forwardButton") { c.skip(step); kick() }
+            bottomButton("goforward.\(Int(step))", id: "forwardButton", label: "Forward \(Int(step)) seconds") { c.skip(step); kick() }
             Spacer()
-            bottomButton("forward.end.fill", id: "nextButton", disabled: !c.hasNext) { c.next(); kick() }
+            bottomButton("forward.end.fill", id: "nextButton", disabled: !c.hasNext, label: "Next") { c.next(); kick() }
             Spacer()
         }
         .foregroundColor(.white)
@@ -687,10 +687,11 @@ struct PlayerView: View {
         Button(action: action) { Image(systemName: icon).font(.system(size: 17)).foregroundColor(.white).frame(width: 40, height: 40).background(.black.opacity(0.35), in: Circle()) }
             .accessibilityIdentifier(id)
     }
-    private func bottomButton(_ icon: String, id: String, big: Bool = false, disabled: Bool = false, action: @escaping () -> Void) -> some View {
+    private func bottomButton(_ icon: String, id: String, big: Bool = false, disabled: Bool = false, label: String, action: @escaping () -> Void) -> some View {
         Button(action: action) { Image(systemName: icon).font(.system(size: big ? 30 : 21, weight: .semibold)).frame(width: 46, height: 44) }
             .disabled(disabled).opacity(disabled ? 0.35 : 1)
             .accessibilityIdentifier(id)
+            .accessibilityLabel(label)
     }
 
     // MARK: Gesture handlers

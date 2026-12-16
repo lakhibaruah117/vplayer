@@ -7,11 +7,12 @@ final class VPlayerUITests: XCTestCase {
         continueAfterFailure = false
         app = XCUIApplication()
         app.launchArguments = ["-uitest", "-reset"]
-        app.launch()
+        // Register before launch so a permission alert shown at startup is handled too.
         addUIInterruptionMonitor(withDescription: "alerts") { a in
             for b in ["Allow", "OK", "Allow Full Access", "Allow While Using App"] where a.buttons[b].exists { a.buttons[b].tap(); return true }
             return false
         }
+        app.launch()
     }
 
     func shot(_ name: String) {
@@ -270,6 +271,16 @@ final class VPlayerUITests: XCTestCase {
         let e = app.staticTexts["videoDiag"]
         return e.waitForExistence(timeout: 5) ? e.label : ""
     }
+    /// Polls the diagnostics readout until `cond` holds or the deadline passes; returns the last readout.
+    private func waitDiag(timeout: TimeInterval = 20, _ cond: (String) -> Bool) -> String {
+        let end = Date().addingTimeInterval(timeout)
+        var d = readDiag()
+        while !cond(d) && Date() < end {
+            Thread.sleep(forTimeInterval: 0.5)
+            d = readDiag()
+        }
+        return d
+    }
 
     private func backgroundRoundTrip(file: String, engine: String) {
         app.terminate()
@@ -283,8 +294,7 @@ final class VPlayerUITests: XCTestCase {
         XCTAssertTrue(cell.waitForExistence(timeout: 10))
         cell.tap()
         XCTAssertTrue(app.buttons["bottomPlayPause"].waitForExistence(timeout: 10), "player did not open")
-        sleep(4)
-        let d0 = readDiag()
+        let d0 = waitDiag { self.diagValue($0, "video") == "ok" }
         XCTAssertEqual(diagValue(d0, "engine"), engine, d0)
         XCTAssertEqual(diagValue(d0, "video"), "ok", "video not rendering before background: \(d0)")
         shot("bg_\(engine)_1_before")
@@ -293,17 +303,21 @@ final class VPlayerUITests: XCTestCase {
         sleep(5)
         app.activate()
         XCTAssertTrue(app.buttons["bottomPlayPause"].waitForExistence(timeout: 10), "player gone after returning")
-        sleep(2)
-        var d1 = readDiag()
+        var d1 = waitDiag { self.diagValue($0, "video") == "ok" }
         // If playback was paused by the system, press play like the user did.
-        sleep(1)
+        sleep(2)
         if diagValue(readDiag(), "pos") == diagValue(d1, "pos") {
             app.buttons["bottomPlayPause"].tap()
             sleep(1)
         }
         d1 = readDiag()
-        sleep(3)
-        let d2 = readDiag()
+        let pos1 = Int(diagValue(d1, "pos")) ?? 0
+        let frames1 = Int(diagValue(d1, "frames")) ?? 0
+        let d2 = waitDiag(timeout: 15) {
+            self.diagValue($0, "video") == "ok"
+                && (Int(self.diagValue($0, "pos")) ?? 0) > pos1
+                && (Int(self.diagValue($0, "frames")) ?? 0) > frames1
+        }
         shot("bg_\(engine)_2_after")
         XCTAssertEqual(diagValue(d2, "video"), "ok", "picture not back after foreground: \(d2)")
         XCTAssertGreaterThan(Int(diagValue(d2, "pos")) ?? 0, Int(diagValue(d1, "pos")) ?? 0, "playback not advancing: \(d1) -> \(d2)")
@@ -464,8 +478,8 @@ final class VPlayerUITests: XCTestCase {
         XCTAssertTrue(cell.waitForExistence(timeout: 10))
         cell.tap()
         XCTAssertTrue(app.buttons["bottomPlayPause"].waitForExistence(timeout: 10), "player did not open")
-        sleep(4)
-        return readDiag()
+        // The HLG clip is only 4 s long: read the readout as soon as HDR state is known, not after it ends.
+        return waitDiag(timeout: 15) { !["", "none"].contains(self.diagValue($0, "hdr")) && self.diagValue($0, "video") == "ok" }
     }
 
     func testHDRClipPlaysThroughAVPlayerInHDR() {
@@ -519,17 +533,14 @@ final class VPlayerUITests: XCTestCase {
         XCTAssertTrue(cell.waitForExistence(timeout: 10))
         cell.tap()
         XCTAssertTrue(app.buttons["bottomPlayPause"].waitForExistence(timeout: 10), "player did not open")
-        _ = app.staticTexts["playerToast"].waitForExistence(timeout: 6)
-        sleep(2)
-        let d0 = readDiag()
+        let d0 = waitDiag(timeout: 30) { (Int(self.diagValue($0, "pos")) ?? 0) >= 23700 }
         XCTAssertGreaterThanOrEqual(Int(diagValue(d0, "pos")) ?? 0, 23700, "did not resume at 39:33: \(d0)")
         shot("R1_long_resumed")
         assertPlayPauseResponds("after resume")
         // −10 s responds
         let p1 = Int(diagValue(readDiag(), "pos")) ?? 0
         app.buttons["backButton"].tap()
-        sleep(1)
-        let p2 = Int(diagValue(readDiag(), "pos")) ?? 0
+        let p2 = Int(diagValue(waitDiag(timeout: 10) { (Int(self.diagValue($0, "pos")) ?? Int.max) < p1 }, "pos")) ?? 0
         XCTAssertLessThan(p2, p1, "-10 s did not respond (\(p1) -> \(p2))")
 
         // Fullscreen button, then everything must still respond
@@ -579,7 +590,10 @@ final class VPlayerUITests: XCTestCase {
         XCTAssertTrue(cell.waitForExistence(timeout: 10))
         cell.tap()
         XCTAssertTrue(app.buttons["bottomPlayPause"].waitForExistence(timeout: 10), "player did not open")
-        sleep(2)
+        // portrait.mp4 is only 4 s: pause at once so playback cannot end (and flip play/pause state)
+        // halfway through the fullscreen/minimise checks on a slow CI simulator.
+        if app.buttons["bottomPlayPause"].label == "Pause" { app.buttons["bottomPlayPause"].tap() }
+        sleep(1)
         app.buttons["fullscreenButton"].tap()
         let exitFS = app.buttons["exitFullscreenButton"]
         XCTAssertTrue(exitFS.waitForExistence(timeout: 10), "portrait fullscreen did not open / app froze")

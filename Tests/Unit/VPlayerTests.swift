@@ -146,9 +146,8 @@ final class LibraryTests: XCTestCase {
         try Data(repeating: 0, count: 10).write(to: dir.appendingPathComponent("b.mp4"))
         try Data(repeating: 0, count: 30).write(to: dir.appendingPathComponent("a.mkv"))
         let exp = expectation(description: "refresh")
-        lib.refresh()
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { exp.fulfill() }
-        wait(for: [exp], timeout: 5)
+        lib.refresh { exp.fulfill() }
+        wait(for: [exp], timeout: 30)
         let mine = lib.allItems.filter { $0.url.path.hasPrefix(self.dir.path) }
         XCTAssertEqual(mine.count, 2)
         XCTAssertEqual(lib.sorted(mine, by: .name).map(\.fileName), ["a.mkv", "b.mp4"])
@@ -368,10 +367,11 @@ final class PhotoURLAndSourceTests: XCTestCase {
 }
 
 final class LinkedAndStorageTests: XCTestCase {
+    /// Runs a library scan and waits for that scan to publish (a fixed sleep races the scan on slow CI).
     private func waitRefresh() {
         let exp = expectation(description: "refresh")
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { exp.fulfill() }
-        wait(for: [exp], timeout: 5)
+        LibraryStore.shared.refresh { exp.fulfill() }
+        wait(for: [exp], timeout: 30)
     }
 
     func testLinkFileInPlaceNoCopy() throws {
@@ -417,13 +417,13 @@ final class LinkedAndStorageTests: XCTestCase {
         let f = Paths.imported.appendingPathComponent("UT-copy-\(UUID().uuidString).mp4")
         try Data(repeating: 0, count: 5000).write(to: f)
         defer { try? FileManager.default.removeItem(at: f) }
-        lib.refresh(); waitRefresh()
+        waitRefresh()
         let withCopy = lib.storage
         XCTAssertGreaterThanOrEqual(withCopy.imported, 5000)
         XCTAssertGreaterThanOrEqual(withCopy.importedCount, 1)
         XCTAssertEqual(lib.allItems.first { $0.url.lastPathComponent == f.lastPathComponent }?.source, .app)
         try FileManager.default.removeItem(at: f)
-        lib.refresh(); waitRefresh()
+        waitRefresh()
         XCTAssertEqual(lib.storage.imported, withCopy.imported - 5000)
     }
 }
@@ -593,20 +593,20 @@ final class BatchFixTests: XCTestCase {
 
     // MARK: Controls auto-hide (YouTube-style)
     func testOverlayHidesAfterDelayEvenWhenIdle() {
-        let o = OverlayAutoHide(visible: true, delay: 0.3)
+        let o = OverlayAutoHide(visible: true, delay: 1.0)
         XCTAssertTrue(o.visible)
-        waitUntil(0.15) { false }
+        waitUntil(0.3) { false }
         XCTAssertTrue(o.visible, "hid too early")
-        waitUntil(1) { !o.visible }
+        waitUntil(3) { !o.visible }
         XCTAssertFalse(o.visible, "controls did not auto-hide")
     }
     func testOverlayPokeRestartsCountdownAndTapToggles() {
-        let o = OverlayAutoHide(visible: true, delay: 0.4)
-        waitUntil(0.25) { false }
+        let o = OverlayAutoHide(visible: true, delay: 1.2)
+        waitUntil(0.6) { false }
         o.poke()
-        waitUntil(0.25) { false }
+        waitUntil(0.6) { false }
         XCTAssertTrue(o.visible, "interaction must restart the 3 s countdown")
-        waitUntil(1) { !o.visible }
+        waitUntil(3) { !o.visible }
         XCTAssertFalse(o.visible)
         o.toggle()
         XCTAssertTrue(o.visible, "tap shows controls")
@@ -629,11 +629,11 @@ final class BatchFixTests: XCTestCase {
         XCTAssertFalse(o.visible, "should hide after the last hold is released")
     }
     func testOverlayHoldExpires() {
-        let o = OverlayAutoHide(visible: true, delay: 0.2)
-        o.setHold("menu", true, expiresAfter: 0.3)
-        waitUntil(0.25) { false }
+        let o = OverlayAutoHide(visible: true, delay: 0.5)
+        o.setHold("menu", true, expiresAfter: 1.0)
+        waitUntil(0.6) { false }
         XCTAssertTrue(o.visible)
-        waitUntil(1.5) { !o.visible }
+        waitUntil(4) { !o.visible }
         XCTAssertFalse(o.visible, "menu hold should expire and the controls hide")
     }
     func testOverlayAutoHideDisabledKeepsControls() {

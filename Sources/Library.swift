@@ -51,6 +51,10 @@ final class LibraryStore: ObservableObject {
     var storageUsed: Int64 { storage.total }
 
     private var resolvedLinked: [UUID: URL] = [:]
+    /// Monotonic scan id: overlapping refreshes (launch, foreground, pull-to-refresh, tests) finish out of
+    /// order on a slow device, and an older scan must never overwrite a newer one's results.
+    private var refreshGeneration = 0
+    private let refreshGenerationLock = NSLock()
     private let fm = FileManager.default
     private var photoSub: AnyCancellable?
 
@@ -83,6 +87,7 @@ final class LibraryStore: ObservableObject {
     }
 
     func refresh(completion: (() -> Void)? = nil) {
+        refreshGenerationLock.lock(); refreshGeneration += 1; let generation = refreshGeneration; refreshGenerationLock.unlock()
         resolveMissingLinks()
         isRefreshing = true
         let linked = linkedFolders.compactMap { lf in resolvedLinked[lf.id].map { (lf, $0) } }
@@ -124,6 +129,8 @@ final class LibraryStore: ObservableObject {
             }
             let files = LibraryQuery.merge([items])
             DispatchQueue.main.async {
+                self.refreshGenerationLock.lock(); let isLatest = generation == self.refreshGeneration; self.refreshGenerationLock.unlock()
+                guard isLatest else { completion?(); return }
                 self.fileItems = files
                 self.allItems = LibraryQuery.merge([files, PhotosLibrary.shared.items])
                 self.storage = st
