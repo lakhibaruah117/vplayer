@@ -71,6 +71,16 @@ enum TestSupport {
                 if !fm.fileExists(atPath: dst.path) { try? fm.copyItem(at: src, to: dst) }
             }
         }
+        if ProcessInfo.processInfo.arguments.contains("-longSeed") {
+            // 1 h 49 m 19 s MOV (tiny 1 fps picture) with saved progress at 39:33, like the long video Lakhi
+            // resumed when every button stopped responding.
+            let long = Paths.ensure(Paths.documents.appendingPathComponent("LongTest", isDirectory: true))
+            if let src = Bundle.main.url(forResource: "long", withExtension: "mov") {
+                let dst = long.appendingPathComponent("long.mov")
+                if !fm.fileExists(atPath: dst.path) { try? fm.copyItem(at: src, to: dst) }
+                PlaybackStore.shared.save(position: 2373, duration: 6559, for: dst)
+            }
+        }
         if ProcessInfo.processInfo.arguments.contains("-auditSeed") {
             // Mixed portrait / landscape / audio / UUID-named media for the layout-audit screenshots.
             let audit = Paths.ensure(Paths.documents.appendingPathComponent("Audit Mix", isDirectory: true))

@@ -830,3 +830,79 @@ final class HDRTests: XCTestCase {
         XCTAssertTrue(AppSettings.shared.hdrVideo)
     }
 }
+
+/// Regression: two video holders on screen at once (animated switch to fullscreen / mini player) must not fight
+/// over the shared container. They used to re-claim it from layoutSubviews, an endless layout loop that froze the
+/// main thread (buttons dead, no PiP, black screen after returning to the app).
+final class VideoHolderTests: XCTestCase {
+    private func window() -> UIWindow {
+        let scene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
+        let w = scene.map { UIWindow(windowScene: $0) } ?? UIWindow(frame: UIScreen.main.bounds)
+        w.frame = CGRect(x: 0, y: 0, width: 390, height: 844)
+        w.rootViewController = UIViewController()
+        w.isHidden = false
+        return w
+    }
+
+    func testArbiterNewestHolderWinsAndOwnerLeavingHandsBack() {
+        let content = UIView()
+        let a = VideoHolderArbiter(content: content)
+        let w = window()
+        let h1 = UIView(frame: CGRect(x: 0, y: 0, width: 390, height: 220))
+        let h2 = UIView(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
+        w.rootViewController!.view.addSubview(h1)
+        a.holderAppeared(h1)
+        XCTAssertTrue(content.superview === h1)
+        XCTAssertEqual(content.frame, h1.bounds)
+        w.rootViewController!.view.addSubview(h2)
+        a.holderAppeared(h2)
+        XCTAssertTrue(content.superview === h2, "newest holder must own the video")
+        XCTAssertEqual(content.frame, h2.bounds)
+        // the old holder leaving does not move it
+        h1.removeFromSuperview(); a.holderDisappeared(h1)
+        XCTAssertTrue(content.superview === h2)
+        // the owner leaving while another holder is still on screen hands it over
+        w.rootViewController!.view.addSubview(h1); a.holderAppeared(h1)
+        XCTAssertTrue(content.superview === h1)
+        h1.removeFromSuperview(); a.holderDisappeared(h1)
+        XCTAssertTrue(content.superview === h2, "video must go back to the holder still on screen")
+        w.isHidden = true
+    }
+
+    func testTwoHoldersOnScreenDoNotLoopOverTheContainer() throws {
+        guard let url = Bundle.main.url(forResource: "sample", withExtension: "mp4") else { throw XCTSkip("no sample.mp4") }
+        let c = PlayerController(request: PlaybackRequest(urls: [url], index: 0, forceEngine: .av))
+        let w = window()
+        let root = w.rootViewController!.view!
+        let portrait = VideoHolderView(frame: CGRect(x: 0, y: 0, width: 390, height: 220))
+        portrait.controller = c
+        root.addSubview(portrait)
+        let fullscreen = VideoHolderView(frame: root.bounds)
+        fullscreen.controller = c
+        root.addSubview(fullscreen)   // both on screen, like SwiftUI's fade between layouts
+        let movesBefore = c.holders.moves
+        let started = Date()
+        for i in 0..<200 {
+            // animation frames: both holders change size and lay out again and again
+            portrait.frame.size.height = 220 + CGFloat(i % 3)
+            fullscreen.frame.size.height = root.bounds.height - CGFloat(i % 3)
+            portrait.setNeedsLayout(); fullscreen.setNeedsLayout()
+            root.layoutIfNeeded()
+        }
+        XCTAssertLessThan(Date().timeIntervalSince(started), 2, "layout passes took too long (layout loop?)")
+        XCTAssertEqual(c.holders.moves, movesBefore, "holders must not steal the container from layoutSubviews")
+        XCTAssertTrue(c.container.superview === fullscreen, "the newest holder shows the video")
+        XCTAssertEqual(c.container.frame, fullscreen.bounds)
+        XCTAssertTrue(fullscreen.ownsContainer && !portrait.ownsContainer)
+        // fade finished: the old layout leaves
+        portrait.removeFromSuperview()
+        XCTAssertTrue(c.container.superview === fullscreen)
+        // and back: the portrait layout returns while fullscreen fades out
+        root.addSubview(portrait)
+        XCTAssertTrue(c.container.superview === portrait)
+        fullscreen.removeFromSuperview()
+        XCTAssertTrue(c.container.superview === portrait)
+        XCTAssertEqual(c.container.frame, portrait.bounds)
+        c.close(); w.isHidden = true
+    }
+}

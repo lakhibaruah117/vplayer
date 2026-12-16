@@ -135,6 +135,8 @@ final class PlayerController: NSObject, ObservableObject {
     @Published var toast: String?
 
     let container = PlayerContainerView()
+    /// Which on-screen video holder (portrait / fullscreen / mini) shows `container`; see VideoHolderView.
+    lazy var holders = VideoHolderArbiter(content: container)
     private(set) var vlc: VLCMediaPlayer?
     private(set) var av: AVPlayer?
     private var avTimeObs: Any?

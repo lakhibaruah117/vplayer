@@ -424,7 +424,7 @@ final class VPlayerUITests: XCTestCase {
         XCTAssertTrue(alert.waitForExistence(timeout: 5), "no confirmation alert")
         XCTAssertTrue(alert.staticTexts.containing(NSPredicate(format: "label CONTAINS 'not just VPlayer'")).firstMatch.exists)
         shot("D2_delete_confirm")
-        alert.buttons["Delete"].tap()
+        alert.buttons.matching(NSPredicate(format: "label == %@", "Delete")).firstMatch.tap()
         let gone = NSPredicate(format: "exists == false")
         expectation(for: gone, evaluatedWith: app.buttons["media_sample2.mp4"])
         waitForExpectations(timeout: 10)
@@ -443,7 +443,7 @@ final class VPlayerUITests: XCTestCase {
         del.tap()
         let alert = app.alerts["Delete permanently?"]
         XCTAssertTrue(alert.waitForExistence(timeout: 5))
-        alert.buttons["Delete"].tap()
+        alert.buttons.matching(NSPredicate(format: "label == %@", "Delete")).firstMatch.tap()
         let gone = NSPredicate(format: "exists == false")
         expectation(for: gone, evaluatedWith: app.buttons["media_sample.mkv"])
         waitForExpectations(timeout: 10)
@@ -482,5 +482,115 @@ final class VPlayerUITests: XCTestCase {
         XCTAssertEqual(diagValue(d, "engine"), "av", d)
         XCTAssertEqual(diagValue(d, "video"), "ok", d)
         XCTAssertEqual(diagValue(d, "hdr"), "sdr", "HDR off should tone-map via a BT.709 composition: \(d)")
+    }
+
+    // MARK: Regression: buttons dead / no PiP / black screen after fullscreen or minimise (main-thread layout loop)
+    private func waitLabel(_ e: XCUIElement, _ label: String, timeout: TimeInterval = 4) -> Bool {
+        let exp = XCTNSPredicateExpectation(predicate: NSPredicate(format: "label == %@", label), object: e)
+        return XCTWaiter().wait(for: [exp], timeout: timeout) == .completed
+    }
+    /// The app answers within a few seconds and its 0.5 s diagnostics timer keeps running (main thread alive).
+    private func assertMainThreadAlive(_ context: String, file: StaticString = #filePath, line: UInt = #line) {
+        let start = Date()
+        let d0 = readDiag()
+        XCTAssertLessThan(Date().timeIntervalSince(start), 15, "UI query took too long (\(context)): app frozen?", file: file, line: line)
+        XCTAssertFalse(d0.isEmpty, "no diagnostics readout (\(context))", file: file, line: line)
+    }
+    private func assertPlayPauseResponds(_ context: String, file: StaticString = #filePath, line: UInt = #line) {
+        let b = app.buttons["bottomPlayPause"]
+        XCTAssertTrue(b.waitForExistence(timeout: 8), "bottom play/pause missing (\(context))", file: file, line: line)
+        let before = b.label
+        let expected = before == "Pause" ? "Play" : "Pause"
+        b.tap()
+        XCTAssertTrue(waitLabel(b, expected), "play/pause did not respond (\(context)): still \(b.label)", file: file, line: line)
+        b.tap()
+        XCTAssertTrue(waitLabel(b, before), "play/pause did not respond to the second tap (\(context))", file: file, line: line)
+    }
+
+    func testLongVideoResumeThenButtonsFullscreenMinimiseBackground() {
+        app.terminate()
+        app.launchArguments = ["-uitest", "-reset", "-longSeed"]
+        app.launch()
+        tab("Library")
+        let folder = app.buttons["folder_LongTest"]
+        XCTAssertTrue(folder.waitForExistence(timeout: 10), "LongTest folder not shown")
+        folder.tap()
+        let cell = app.buttons["media_long.mov"]
+        XCTAssertTrue(cell.waitForExistence(timeout: 10))
+        cell.tap()
+        XCTAssertTrue(app.buttons["bottomPlayPause"].waitForExistence(timeout: 10), "player did not open")
+        _ = app.staticTexts["playerToast"].waitForExistence(timeout: 6)
+        sleep(2)
+        let d0 = readDiag()
+        XCTAssertGreaterThanOrEqual(Int(diagValue(d0, "pos")) ?? 0, 23700, "did not resume at 39:33: \(d0)")
+        shot("R1_long_resumed")
+        assertPlayPauseResponds("after resume")
+        // −10 s responds
+        let p1 = Int(diagValue(readDiag(), "pos")) ?? 0
+        app.buttons["backButton"].tap()
+        sleep(1)
+        let p2 = Int(diagValue(readDiag(), "pos")) ?? 0
+        XCTAssertLessThan(p2, p1, "-10 s did not respond (\(p1) -> \(p2))")
+
+        // Fullscreen button, then everything must still respond
+        app.buttons["fullscreenButton"].tap()
+        let exitFS = app.buttons["exitFullscreenButton"]
+        XCTAssertTrue(exitFS.waitForExistence(timeout: 10), "fullscreen did not open / app froze")
+        assertMainThreadAlive("in fullscreen")
+        shot("R2_long_fullscreen")
+        exitFS.tap()
+        XCTAssertTrue(app.buttons["bottomPlayPause"].waitForExistence(timeout: 10), "portrait layout did not come back")
+        XCUIDevice.shared.orientation = .portrait
+        sleep(1)
+        assertPlayPauseResponds("after leaving fullscreen")
+
+        // Minimise chevron + expand
+        app.buttons["minimizeButton"].tap()
+        XCTAssertTrue(app.buttons["miniPlayPause"].waitForExistence(timeout: 8), "mini player did not open / app froze")
+        assertMainThreadAlive("mini player")
+        app.buttons["miniExpand"].tap()
+        XCTAssertTrue(app.buttons["bottomPlayPause"].waitForExistence(timeout: 8))
+
+        // Home screen and back: UI must be there and respond
+        XCUIDevice.shared.press(.home)
+        sleep(4)
+        app.activate()
+        XCTAssertTrue(app.buttons["bottomPlayPause"].waitForExistence(timeout: 10), "player UI gone after returning (black screen)")
+        XCTAssertTrue(app.buttons["bottomPlayPause"].isHittable, "player UI not hittable after returning")
+        assertMainThreadAlive("after returning from Home")
+        shot("R3_long_after_home")
+        assertPlayPauseResponds("after returning from Home")
+
+        // Close X responds
+        app.buttons["playerCloseBottom"].tap()
+        XCTAssertFalse(app.buttons["bottomPlayPause"].waitForExistence(timeout: 3), "close X did not respond")
+    }
+
+    /// Portrait video: the fullscreen button animates between two layouts (this froze the app in CI before).
+    func testPortraitVideoFullscreenButtonAndChevronDoNotFreeze() {
+        app.terminate()
+        app.launchArguments = ["-uitest", "-reset", "-auditSeed"]
+        app.launch()
+        tab("Library")
+        let folder = app.buttons["folder_Audit Mix"]
+        XCTAssertTrue(folder.waitForExistence(timeout: 10), "Audit Mix folder not shown")
+        folder.tap()
+        let cell = app.buttons["media_portrait.mp4"]
+        XCTAssertTrue(cell.waitForExistence(timeout: 10))
+        cell.tap()
+        XCTAssertTrue(app.buttons["bottomPlayPause"].waitForExistence(timeout: 10), "player did not open")
+        sleep(2)
+        app.buttons["fullscreenButton"].tap()
+        let exitFS = app.buttons["exitFullscreenButton"]
+        XCTAssertTrue(exitFS.waitForExistence(timeout: 10), "portrait fullscreen did not open / app froze")
+        assertMainThreadAlive("portrait fullscreen")
+        shot("R4_portrait_fullscreen")
+        exitFS.tap()
+        XCTAssertTrue(app.buttons["bottomPlayPause"].waitForExistence(timeout: 10))
+        assertPlayPauseResponds("after portrait fullscreen")
+        app.buttons["minimizeButton"].tap()
+        XCTAssertTrue(app.buttons["miniPlayPause"].waitForExistence(timeout: 8), "mini player did not open / app froze")
+        app.buttons["miniClose"].tap()
+        XCTAssertFalse(app.buttons["miniPlayPause"].waitForExistence(timeout: 3), "mini close did not respond")
     }
 }

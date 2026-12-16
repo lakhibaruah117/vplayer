@@ -4,27 +4,60 @@ import MediaPlayer
 import UniformTypeIdentifiers
 
 /// Hosts the controller's single video view. Each SwiftUI layout (portrait, fullscreen, mini) gets its own
-/// holder that claims the shared container when it is on screen, so switching layouts never leaves the
-/// video detached (that showed as a black video area, e.g. with VLC while paused).
+/// holder. Only ONE holder owns the shared container at a time, decided by `VideoHolderArbiter`: the holder that
+/// most recently came on screen wins, and when the owner leaves the screen the container moves to the newest
+/// holder still on screen.
+///
+/// Holders must never "claim" the container from layoutSubviews: during an animated layout switch (fullscreen
+/// button, minimise chevron) SwiftUI keeps the outgoing layout in the window while the new one fades in, and two
+/// holders stealing the container back and forth from layoutSubviews invalidated each other's layout forever.
+/// That infinite layout loop froze the main thread (no button worked, no PiP on Home, black screen on return).
 final class VideoHolderView: UIView {
     weak var controller: PlayerController?
     private var lastSize: CGSize = .zero
     override init(frame: CGRect) { super.init(frame: frame); backgroundColor = .black; clipsToBounds = true }
     required init?(coder: NSCoder) { fatalError() }
-    func claim() {
-        guard let c = controller, window != nil else { return }
-        let v = c.container
-        if v.superview !== self { addSubview(v) }
-        if v.frame != bounds { v.frame = bounds }
+    var ownsContainer: Bool { controller.map { $0.container.superview === self } ?? false }
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        guard let c = controller else { return }
+        if window != nil { c.holders.holderAppeared(self) } else { c.holders.holderDisappeared(self) }
     }
-    override func didMoveToWindow() { super.didMoveToWindow(); claim() }
     override func layoutSubviews() {
         super.layoutSubviews()
-        claim()
+        // Only the owner touches the container, and only its frame (never re-parents it here).
+        guard let c = controller, c.container.superview === self else { return }
+        if c.container.frame != bounds { c.container.frame = bounds }
         if bounds.size != lastSize, bounds.width > 0 {
             lastSize = bounds.size
-            controller?.containerResized()
+            c.containerResized()
         }
+    }
+}
+
+/// Decides which on-screen holder shows the single video container (unit-tested).
+final class VideoHolderArbiter {
+    let content: UIView
+    private var holders: [WeakHolder] = []   // in order of appearance, newest last
+    /// How many times the container changed holder (diagnostics / regression test for the layout loop).
+    private(set) var moves = 0
+    private struct WeakHolder { weak var view: UIView? }
+    init(content: UIView) { self.content = content }
+
+    var owner: UIView? { content.superview }
+    func holderAppeared(_ h: UIView) {
+        holders.removeAll { $0.view == nil || $0.view === h }
+        holders.append(WeakHolder(view: h))
+        attach(to: h)
+    }
+    func holderDisappeared(_ h: UIView) {
+        holders.removeAll { $0.view == nil || $0.view === h }
+        guard content.superview === h || content.superview == nil else { return }
+        if let next = holders.last(where: { $0.view?.window != nil })?.view { attach(to: next) }
+    }
+    private func attach(to h: UIView) {
+        if content.superview !== h { h.addSubview(content); moves += 1 }
+        if content.frame != h.bounds { content.frame = h.bounds }
     }
 }
 
@@ -36,8 +69,7 @@ struct VideoSurface: UIViewRepresentable {
         return h
     }
     func updateUIView(_ uiView: VideoHolderView, context: Context) {
-        uiView.controller = controller
-        uiView.setNeedsLayout()
+        if uiView.controller !== controller { uiView.controller = controller }
     }
 }
 
