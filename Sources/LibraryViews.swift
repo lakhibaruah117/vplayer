@@ -91,6 +91,7 @@ struct MediaActions: View {
     @Binding var renaming: MediaItem?
     @Binding var moving: [URL]
     @Binding var addRequest: PlaylistAddRequest?
+    @Binding var deleting: DeleteRequest?
     @EnvironmentObject var library: LibraryStore
     var body: some View {
         if let playAll { Button { playAll() } label: { Label("Play", systemImage: "play.fill") } }
@@ -101,12 +102,11 @@ struct MediaActions: View {
             if item.url.path.hasPrefix(Paths.documents.path) { Button { moving = [item.url] } label: { Label("Move to folder", systemImage: "folder") } }
             ShareLink(item: item.url) { Label("Share", systemImage: "square.and.arrow.up") }
             if isLinkedFile {
-                Button(role: .destructive) { library.delete([item.url]) } label: { Label("Remove from VPlayer (keeps the file)", systemImage: "minus.circle") }
-            } else {
-                Button(role: .destructive) { library.delete([item.url]) } label: { Label(item.source == .linked ? "Delete file from Files" : "Delete", systemImage: "trash") }
+                Button { library.delete([item.url]) } label: { Label("Remove from VPlayer (keeps the file)", systemImage: "minus.circle") }
             }
-        } else if item.url.isPhotoAsset {
-            Text("In your Photos library — no copy stored")
+        }
+        if DeletePlan.canDelete(item.url) {
+            Button(role: .destructive) { deleting = DeleteRequest(urls: [item.url]) } label: { Label("Delete", systemImage: "trash") }
         }
     }
 }
@@ -122,6 +122,7 @@ struct MediaCollection: View {
     @State private var renameText = ""
     @State private var moving: [URL] = []
     @State private var addRequest: PlaylistAddRequest?
+    @State private var deleting: DeleteRequest?
 
     var body: some View {
         Group {
@@ -136,6 +137,7 @@ struct MediaCollection: View {
                 LazyVStack(spacing: 0) {
                     ForEach(Array(items.enumerated()), id: \.element.id) { i, item in
                         cell(item, i, listCell(item))
+                            .swipeToDelete(enabled: !selecting && DeletePlan.canDelete(item.url)) { deleting = DeleteRequest(urls: [item.url]) }
                     }
                 }
                 .padding(.horizontal, 16)
@@ -151,6 +153,7 @@ struct MediaCollection: View {
             FolderPicker { dest in library.move(moving, to: dest); moving = [] }
         }
         .playlistPicker($addRequest)
+        .deleteConfirmation($deleting)
     }
 
     /// Uniform grid: 2 equal columns on iPhone (more on wide screens), 12pt gaps.
@@ -173,7 +176,7 @@ struct MediaCollection: View {
             }
         }
         .buttonStyle(.plain)
-        .contextMenu { MediaActions(item: item, playAll: { presenter.play(items.map(\.url), index: i) }, renaming: $renaming, moving: $moving, addRequest: $addRequest) }
+        .contextMenu { MediaActions(item: item, playAll: { presenter.play(items.map(\.url), index: i) }, renaming: $renaming, moving: $moving, addRequest: $addRequest, deleting: $deleting) }
         .accessibilityIdentifier("media_\(item.fileName)")
     }
 
@@ -244,6 +247,7 @@ struct LibraryView: View {
     @State private var showStorage = false
     @State private var confirmMigration = false
     @State private var addRequest: PlaylistAddRequest?
+    @State private var deleting: DeleteRequest?
     @AppStorage("vp.photoCopiesPromptDismissed") private var migrationDismissed = false
 
     var sortMode: SortMode { SortMode(rawValue: settings.sortRaw) ?? .date }
@@ -277,6 +281,7 @@ struct LibraryView: View {
             .toolbar { toolbar }
             .playlistPicker($addRequest) { selection = []; selecting = false }
             .safeAreaInset(edge: .bottom) { if selecting { selectionBar } }
+            .deleteConfirmation($deleting) { selection = []; selecting = false }
             .navigationDestination(for: FolderItem.self) { f in FolderBrowserView(dir: f.url) }
             .navigationDestination(for: AllVideosRoute.self) { r in AllVideosPage(route: r) }
             .alert("New folder", isPresented: $newFolder) {
@@ -406,8 +411,7 @@ struct LibraryView: View {
             Button { addRequest = PlaylistAddRequest(urls: orderedSelection) } label: { Image(systemName: "text.badge.plus") }
                 .disabled(selection.isEmpty).accessibilityIdentifier("selectionAddToPlaylist").accessibilityLabel("Add to playlist")
             Button { moving = Array(selection).filter { $0.isFileURL && $0.path.hasPrefix(Paths.documents.path) } } label: { Image(systemName: "folder") }.disabled(selection.isEmpty)
-            Button(role: .destructive) { library.delete(Array(selection)); selection = []; selecting = false } label: { Image(systemName: "trash") }
-                .disabled(selection.isEmpty || !selection.contains { $0.isFileURL })
+            DeleteSelectionButton(selection: selection) { deleting = DeleteRequest(urls: orderedSelection.filter(DeletePlan.canDelete)) }
         }
         .font(.title3)
         .padding(.horizontal, 20).padding(.vertical, 12)
@@ -492,6 +496,7 @@ struct FolderBrowserView: View {
     @State private var renamingFolder: FolderItem?
     @State private var renameText = ""
     @State private var addRequest: PlaylistAddRequest?
+    @State private var deleting: DeleteRequest?
 
     var body: some View {
         let c = library.contents(of: dir, hideEmptyLinked: true)
@@ -545,6 +550,7 @@ struct FolderBrowserView: View {
         .onChange(of: typeFilter) { _, f in f.save(Self.key(dir)) }
         .id(library.refreshToken)
         .playlistPicker($addRequest) { selection = []; selecting = false }
+        .deleteConfirmation($deleting) { selection = []; selecting = false }
         .toolbar {
             ToolbarItemGroup(placement: .topBarTrailing) {
                 Button(selecting ? "Done" : "Select") { selecting.toggle(); selection = [] }
@@ -563,7 +569,7 @@ struct FolderBrowserView: View {
                     Spacer()
                     Button { addRequest = PlaylistAddRequest(urls: files.map(\.url).filter { selection.contains($0) }) } label: { Image(systemName: "text.badge.plus") }
                         .disabled(selection.isEmpty).accessibilityIdentifier("selectionAddToPlaylist").accessibilityLabel("Add to playlist")
-                    Button(role: .destructive) { library.delete(Array(selection)); selection = []; selecting = false } label: { Image(systemName: "trash") }.disabled(selection.isEmpty)
+                    DeleteSelectionButton(selection: selection) { deleting = DeleteRequest(urls: files.map(\.url).filter { selection.contains($0) }) }
                 }.font(.title3).padding(.horizontal, 20).padding(.vertical, 12).background(.bar)
             }
         }
@@ -595,5 +601,20 @@ struct FolderPicker: View {
             .navigationTitle("Move to").navigationBarTitleDisplayMode(.inline)
             .toolbar { Button("Cancel") { dismiss() } }
         }
+    }
+}
+
+/// "Delete N" in the multi-select bar (red, disabled when nothing deletable is selected).
+struct DeleteSelectionButton: View {
+    let selection: Set<URL>
+    let action: () -> Void
+    var body: some View {
+        let n = selection.filter(DeletePlan.canDelete).count
+        Button(role: .destructive, action: action) {
+            Label(n > 0 ? "Delete \(n)" : "Delete", systemImage: "trash").labelStyle(.titleAndIcon).font(.subheadline.weight(.semibold))
+        }
+        .foregroundColor(n > 0 ? .red : .secondary)
+        .disabled(n == 0)
+        .accessibilityIdentifier("selectionDelete")
     }
 }

@@ -386,4 +386,101 @@ final class VPlayerUITests: XCTestCase {
 
     func testBackgroundForegroundVideoAVPlayer() { backgroundRoundTrip(file: "bgtest.mp4", engine: "av") }
     func testBackgroundForegroundVideoVLC() { backgroundRoundTrip(file: "bgtest.mkv", engine: "vlc") }
+
+    // MARK: Sources › Linked Files (separate screen, Dec 2026)
+    func testSourcesLinkedFilesScreen() {
+        tab("Sources")
+        let btn = app.buttons["linkedFilesButton"]
+        var tries = 0
+        while !(btn.exists && btn.isHittable) && tries < 4 { app.swipeUp(); tries += 1 }
+        XCTAssertTrue(btn.waitForExistence(timeout: 5), "Linked Files button missing in Sources")
+        XCTAssertFalse(app.staticTexts["LINKED FILES"].exists, "old inline Linked files section still shown")
+        shot("L1_sources_linked_files_button")
+        btn.tap()
+        XCTAssertTrue(app.navigationBars["Linked Files"].waitForExistence(timeout: 5), "Linked Files screen did not open")
+        XCTAssertTrue(app.staticTexts["No linked files yet"].waitForExistence(timeout: 5), "empty state missing")
+        XCTAssertTrue(app.buttons["linkedFilesAdd"].exists, "Add files button missing")
+        shot("L2_linked_files_empty")
+    }
+
+    // MARK: Delete from All Videos (permanent, with confirmation)
+    private func openAllVideosPage() {
+        tab("Library")
+        let all = app.buttons["folder_All Videos"]
+        XCTAssertTrue(all.waitForExistence(timeout: 10), "All Videos folder missing")
+        all.tap()
+    }
+
+    func testDeleteFromAllVideosContextMenu() {
+        openAllVideosPage()
+        let cell = app.buttons["media_sample2.mp4"]
+        XCTAssertTrue(cell.waitForExistence(timeout: 10))
+        cell.press(forDuration: 1.2)
+        let del = app.buttons["Delete"].firstMatch
+        XCTAssertTrue(del.waitForExistence(timeout: 5), "Delete missing from context menu")
+        shot("D1_context_menu_delete")
+        del.tap()
+        let alert = app.alerts["Delete permanently?"]
+        XCTAssertTrue(alert.waitForExistence(timeout: 5), "no confirmation alert")
+        XCTAssertTrue(alert.staticTexts.containing(NSPredicate(format: "label CONTAINS 'not just VPlayer'")).firstMatch.exists)
+        shot("D2_delete_confirm")
+        alert.buttons["Delete"].tap()
+        let gone = NSPredicate(format: "exists == false")
+        expectation(for: gone, evaluatedWith: app.buttons["media_sample2.mp4"])
+        waitForExpectations(timeout: 10)
+        XCTAssertTrue(app.buttons["media_sample.mp4"].exists, "other videos should stay")
+    }
+
+    func testDeleteMultiSelectInAllVideos() {
+        openAllVideosPage()
+        XCTAssertTrue(app.buttons["media_sample.mp4"].waitForExistence(timeout: 10))
+        app.buttons["allVideosSelect"].tap()
+        app.buttons["media_sample.mp4"].tap()
+        app.buttons["media_sample.mkv"].tap()
+        let del = app.buttons["selectionDelete"]
+        XCTAssertTrue(del.waitForExistence(timeout: 5))
+        XCTAssertTrue(del.label.contains("2"), "expected Delete 2, got \(del.label)")
+        del.tap()
+        let alert = app.alerts["Delete permanently?"]
+        XCTAssertTrue(alert.waitForExistence(timeout: 5))
+        alert.buttons["Delete"].tap()
+        let gone = NSPredicate(format: "exists == false")
+        expectation(for: gone, evaluatedWith: app.buttons["media_sample.mkv"])
+        waitForExpectations(timeout: 10)
+        XCTAssertFalse(app.buttons["media_sample.mp4"].exists)
+        XCTAssertTrue(app.buttons["media_sample2.mp4"].exists)
+    }
+
+    // MARK: HDR (10-bit HEVC HLG clip, like an iPhone camera video)
+    private func playHDRClip(extraArgs: [String]) -> String {
+        app.terminate()
+        app.launchArguments = ["-uitest", "-reset", "-hdrSeed"] + extraArgs
+        app.launch()
+        tab("Library")
+        let folder = app.buttons["folder_HDRTest"]
+        XCTAssertTrue(folder.waitForExistence(timeout: 10), "HDRTest folder not shown")
+        folder.tap()
+        let cell = app.buttons["media_hlg.mov"]
+        XCTAssertTrue(cell.waitForExistence(timeout: 10))
+        cell.tap()
+        XCTAssertTrue(app.buttons["bottomPlayPause"].waitForExistence(timeout: 10), "player did not open")
+        sleep(4)
+        return readDiag()
+    }
+
+    func testHDRClipPlaysThroughAVPlayerInHDR() {
+        let d = playHDRClip(extraArgs: [])
+        shot("H1_hlg_hdr_on")
+        XCTAssertEqual(diagValue(d, "engine"), "av", d)
+        XCTAssertEqual(diagValue(d, "video"), "ok", d)
+        XCTAssertEqual(diagValue(d, "hdr"), "hdr", "HLG clip should be detected as HDR and shown natively: \(d)")
+    }
+
+    func testHDRClipToneMappedWhenHDROff() {
+        let d = playHDRClip(extraArgs: ["-set.hdrVideo", "NO"])
+        shot("H2_hlg_sdr_tonemapped")
+        XCTAssertEqual(diagValue(d, "engine"), "av", d)
+        XCTAssertEqual(diagValue(d, "video"), "ok", d)
+        XCTAssertEqual(diagValue(d, "hdr"), "sdr", "HDR off should tone-map via a BT.709 composition: \(d)")
+    }
 }

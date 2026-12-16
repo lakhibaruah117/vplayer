@@ -318,6 +318,18 @@ final class PlaybackStore {
         d.set(recents, forKey: "vp.recents")
     }
     func clearRecents() { recents = []; d.set(recents, forKey: "vp.recents") }
+    /// Drops everything remembered about deleted videos (resume position, duration, history).
+    func forget(keys: Set<String>) {
+        guard !keys.isEmpty else { return }
+        for k in keys { positions[k] = nil; durations[k] = nil; lastPlayed[k] = nil }
+        recents.removeAll { keys.contains($0) }
+        d.set(positions, forKey: "vp.positions"); d.set(durations, forKey: "vp.durations")
+        d.set(recents, forKey: "vp.recents"); d.set(lastPlayed, forKey: "vp.lastPlayed")
+    }
+    func hasRecord(_ url: URL) -> Bool {
+        let k = Self.key(url)
+        return positions[k] != nil || durations[k] != nil || lastPlayed[k] != nil || recents.contains(k)
+    }
     func rename(from: URL, to: URL) {
         let a = Self.key(from), b = Self.key(to)
         if let v = positions[a] { positions[b] = v; positions[a] = nil }
@@ -352,6 +364,8 @@ final class AppSettings: ObservableObject {
     @AppStorage("set.desktopTerabox") var teraboxDesktopMode: Bool = false
     /// Show a video only once when it is both in Files and in Photos.
     @AppStorage("set.hideDuplicates") var hideDuplicates: Bool = false
+    /// HDR video (iPhone HLG / Dolby Vision) shown in HDR. Off = AVFoundation tone-maps it to SDR (BT.709).
+    @AppStorage("set.hdrVideo") var hdrVideo: Bool = true
 }
 
 enum SortMode: String, CaseIterable, Identifiable {

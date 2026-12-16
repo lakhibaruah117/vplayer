@@ -284,6 +284,7 @@ struct PlayerView: View {
         .preferredColorScheme(.dark)
         .onChange(of: anySheetOpen) { _, open in overlay.setHold("sheet", open) }
         .onAppear { c.start(); scrub.setURL(c.currentURL); overlay.show(); UIApplication.shared.isIdleTimerDisabled = true }
+        .onChange(of: c.currentDeleted) { _, gone in if gone { onClose() } }
         .onDisappear { c.close(); UIApplication.shared.isIdleTimerDisabled = false; if Orientation.isLandscape { Orientation.set(landscape: false) } else { Orientation.unlock() } }
         .onChange(of: c.index) { _, _ in scrub.setURL(c.currentURL) }
         .onChange(of: minimized) { _, m in if m { portraitFullscreen = false; if Orientation.isLandscape { Orientation.set(landscape: false) } } }

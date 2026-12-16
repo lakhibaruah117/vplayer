@@ -126,6 +126,10 @@ final class PlayerController: NSObject, ObservableObject {
     @Published var errorMessage: String?
     @Published var pipActive = false
     @Published var pipPossible = false
+    /// HDR state of the current AVPlayer item for diagnostics: none / hdr / sdr (tone-mapped).
+    private(set) var hdrDiag = "none"
+    /// The video on screen was permanently deleted: the player screen closes.
+    @Published var currentDeleted = false
     @Published var index = 0
     @Published var playlist: [URL] = []
     @Published var toast: String?
@@ -207,6 +211,25 @@ final class PlayerController: NSObject, ObservableObject {
             diagTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in self?.updateDiag() }
         }
         nc.addObserver(self, selector: #selector(audioInterrupted(_:)), name: AVAudioSession.interruptionNotification, object: nil)
+        nc.addObserver(self, selector: #selector(mediaDeleted(_:)), name: .vpMediaDeleted, object: nil)
+    }
+
+    /// Deleted videos leave Up Next; if the one playing was deleted, playback stops and the player closes.
+    @objc private func mediaDeleted(_ n: Notification) {
+        guard let urls = n.userInfo?["urls"] as? [URL], !closed else { return }
+        let run = { [weak self] in
+            guard let self else { return }
+            let r = PlayerQueue.removing(urls, from: self.playlist, current: self.index)
+            if r.currentRemoved {
+                self.close()
+                self.currentDeleted = true
+                return
+            }
+            guard r.playlist.count != self.playlist.count else { return }
+            self.playlist = r.playlist
+            self.index = r.index
+        }
+        if Thread.isMainThread { run() } else { DispatchQueue.main.async(execute: run) }
     }
 
     deinit { NotificationCenter.default.removeObserver(self); diagTimer?.invalidate() }
@@ -263,7 +286,7 @@ final class PlayerController: NSObject, ObservableObject {
         return nil
     }
 
-    private func loadVLC(_ url: URL) {
+    private func loadVLC(_ url: URL, allowSampleBuffer: Bool = true) {
         container.usingAV = false
         let colorInt = Int(UInt32(settings.subtitleColorHex, radix: 16) ?? 0xFFFFFF)
         let opts = ["--sub-text-scale=\(settings.subtitleScale)", "--freetype-color=\(colorInt)", "--freetype-outline-thickness=4"]
@@ -271,7 +294,7 @@ final class PlayerController: NSObject, ObservableObject {
         p.delegate = self
         // Picture in Picture for VLC: route decoded frames into the sample-buffer layer (see VLCPiP.swift).
         var sb = false
-        if settings.vlcPiP && VLCVideoCallbacks.available && !Self.sampleBufferFailed.contains(url) {
+        if allowSampleBuffer && settings.vlcPiP && VLCVideoCallbacks.available && !Self.sampleBufferFailed.contains(url) {
             sb = VLCVideoCallbacks.attach(p, to: ensureFrameSink())
         }
         vlcUsesSampleBuffer = sb
@@ -341,7 +364,7 @@ final class PlayerController: NSObject, ObservableObject {
     /// Photos library video: played straight from PhotoKit (no copy). iCloud-only videos are
     /// downloaded/streamed by Photos with a progress toast.
     private func loadPhotoAsset(_ url: URL, engineOverride: EngineKind?) {
-        if engineOverride == .vlc, let file = photoFileURL[url] { engine = .vlc; loadVLC(file); return }
+        if engineOverride == .vlc, let file = photoFileURL[url] { engine = .vlc; loadVLC(file, allowSampleBuffer: false); return }
         engine = .av
         container.usingAV = true
         isBuffering = true
@@ -383,10 +406,36 @@ final class PlayerController: NSObject, ObservableObject {
         vlcUsesSampleBuffer = false
         vlcPiP?.canStartPictureInPictureAutomaticallyFromInline = false
         if let v = vlcPiP, v.isPictureInPictureActive { v.stopPictureInPicture() }
+        // HDR (iPhone HLG / Dolby Vision): AVPlayerLayer shows it natively. With "HDR video" off, a BT.709
+        // video composition makes AVFoundation tone-map it to SDR. Decided before the item starts playing.
+        let token = loadToken
+        let wantHDR = settings.hdrVideo
+        Task { [weak self] in
+            let isHDR = await HDRVideo.isHDR(asset)
+            let comp = (isHDR && !wantHDR) ? await HDRVideo.sdrComposition(for: asset) : nil
+            await MainActor.run {
+                guard let self, self.loadToken == token, !self.closed else { return }
+                self.hdrDiag = isHDR ? (comp != nil ? "sdr" : "hdr") : "none"
+                self.startAV(asset: asset, composition: comp, hdrSource: isHDR)
+            }
+        }
+    }
+
+    private func startAV(asset: AVAsset, composition: AVVideoComposition?, hdrSource: Bool) {
         let item = AVPlayerItem(asset: asset)
-        let out = AVPlayerItemVideoOutput(pixelBufferAttributes: [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA])
-        item.add(out)
-        avOutput = out
+        if let composition { item.videoComposition = composition }
+        item.appliesPerFrameHDRDisplayMetadata = composition == nil
+        // No AVPlayerItemVideoOutput in normal use: an attached 8-bit BGRA output made AVFoundation decode
+        // iPhone HDR video into SDR BGRA buffers without tone mapping (washed-out, clipped whites). UI tests
+        // attach a 10-bit 4:2:0 output (the decoder's own format, no colour conversion) to count frames.
+        if TestSupport.isUITest {
+            let out = AVPlayerItemVideoOutput(outputSettings: [
+                kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange,
+                AVVideoAllowWideColorKey: true,
+            ])
+            item.add(out)
+            avOutput = out
+        }
         let p = AVPlayer(playerItem: item)
         p.allowsExternalPlayback = true
         // Local files: start/resume instantly instead of waiting to buffer.
@@ -714,7 +763,7 @@ final class PlayerController: NSObject, ObservableObject {
                 let ci = CIImage(cvPixelBuffer: pb)
                 if let cg = CIContext().createCGImage(ci, from: ci.extent) { save(UIImage(cgImage: cg)); return }
             }
-            if let u = currentURL, u.isFileURL {
+            do {
                 let gen = AVAssetImageGenerator(asset: item.asset)
                 gen.appliesPreferredTrackTransform = true
                 gen.requestedTimeToleranceBefore = .zero; gen.requestedTimeToleranceAfter = .zero
@@ -911,7 +960,7 @@ final class PlayerController: NSObject, ObservableObject {
             }
             let attached = av != nil && container.avLayer.player === av
             let ok = attached && container.avLayer.isReadyForDisplay && !container.avLayer.isHidden
-            videoDiag = "engine=av;app=\(state);video=\(ok ? "ok" : "off");frames=\(avFramesSeen);pos=\(Int(position * 10))"
+            videoDiag = "engine=av;app=\(state);video=\(ok ? "ok" : "off");frames=\(avFramesSeen);pos=\(Int(position * 10));hdr=\(hdrDiag)"
         } else if let v = vlc {
             let sb = vlcUsesSampleBuffer
             let drawableOK = sb || (v.drawable as? UIView) === container.vlcView
@@ -1084,5 +1133,35 @@ extension PlayerController: AVPictureInPictureSampleBufferPlaybackDelegate {
         guard duration > 0, duration.isFinite else { return CMTimeRange(start: .negativeInfinity, duration: .positiveInfinity) }
         let start = CMTimeSubtract(now, CMTime(seconds: max(0, position), preferredTimescale: 1000))
         return CMTimeRange(start: start, duration: CMTime(seconds: duration, preferredTimescale: 1000))
+    }
+}
+
+/// Up Next bookkeeping when videos are deleted (unit-tested).
+enum PlayerQueue {
+    static func removing(_ urls: [URL], from playlist: [URL], current: Int) -> (playlist: [URL], index: Int, currentRemoved: Bool) {
+        let keys = Set(urls.map(PlaybackStore.key))
+        let currentRemoved = playlist.indices.contains(current) && keys.contains(PlaybackStore.key(playlist[current]))
+        let before = playlist.prefix(max(0, min(current, playlist.count))).filter { keys.contains(PlaybackStore.key($0)) }.count
+        let kept = playlist.filter { !keys.contains(PlaybackStore.key($0)) }
+        let idx = kept.isEmpty ? 0 : min(max(0, current - before), kept.count - 1)
+        return (kept, idx, currentRemoved)
+    }
+}
+
+/// HDR handling for the AVPlayer path.
+enum HDRVideo {
+    /// True for HLG / PQ / Dolby Vision video tracks (iPhone camera videos are HLG or Dolby Vision 8.4).
+    static func isHDR(_ asset: AVAsset) async -> Bool {
+        guard let tracks = try? await asset.loadTracks(withMediaCharacteristic: .containsHDRVideo) else { return false }
+        return !tracks.isEmpty
+    }
+    /// A composition with BT.709 colour properties: AVFoundation tone-maps HDR to SDR for it
+    /// (the documented way; never a BGRA conversion without colour handling).
+    static func sdrComposition(for asset: AVAsset) async -> AVVideoComposition? {
+        guard let c = try? await AVMutableVideoComposition.videoComposition(withPropertiesOf: asset) else { return nil }
+        c.colorPrimaries = AVVideoColorPrimaries_ITU_R_709_2
+        c.colorTransferFunction = AVVideoTransferFunction_ITU_R_709_2
+        c.colorYCbCrMatrix = AVVideoYCbCrMatrix_ITU_R_709_2
+        return c
     }
 }

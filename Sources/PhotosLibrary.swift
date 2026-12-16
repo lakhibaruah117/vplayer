@@ -134,6 +134,51 @@ final class PhotosLibrary: NSObject, ObservableObject, PHPhotoLibraryChangeObser
         return (name, size)
     }
 
+    /// Removes deleted assets from the list right away (the change observer reloads shortly after).
+    func drop(_ urls: Set<URL>) {
+        let ids = Set(urls.compactMap(PhotoURL.id(of:)))
+        guard !ids.isEmpty else { return }
+        items.removeAll { PhotoURL.id(of: $0.url).map(ids.contains) ?? false }
+    }
+
+    /// Permanently deletes Photos videos in one change block, so iOS asks once (and keeps them in Recently Deleted).
+    /// Asks for read/write access first if needed. Completion on main: (deleted URLs, error message).
+    func deleteAssets(_ urls: [URL], completion: @escaping ([URL], String?) -> Void) {
+        let run = {
+            let ids = urls.compactMap(PhotoURL.id(of:))
+            let assets = PHAsset.fetchAssets(withLocalIdentifiers: ids, options: nil)
+            guard assets.count > 0 else { completion([], "These videos are no longer in your Photos library."); return }
+            var found = Set<String>()
+            assets.enumerateObjects { a, _, _ in found.insert(a.localIdentifier) }
+            PHPhotoLibrary.shared().performChanges({ PHAssetChangeRequest.deleteAssets(assets) }) { ok, err in
+                DispatchQueue.main.async {
+                    if ok {
+                        let done = urls.filter { PhotoURL.id(of: $0).map(found.contains) ?? false }
+                        completion(done, nil)
+                    } else {
+                        let ns = err as NSError?
+                        // The user tapped "Don't Allow" on the system prompt: not an error worth shouting about.
+                        if ns?.domain == "PHPhotosErrorDomain" && ns?.code == 3072 { completion([], nil) }
+                        else { completion([], err?.localizedDescription ?? "Photos didn't delete the video.") }
+                    }
+                }
+            }
+        }
+        let s = PHPhotoLibrary.authorizationStatus(for: .readWrite)
+        if s == .authorized || s == .limited { run(); return }
+        if s == .notDetermined {
+            PHPhotoLibrary.requestAuthorization(for: .readWrite) { ns in
+                DispatchQueue.main.async {
+                    self.status = ns
+                    if ns == .authorized || ns == .limited { run() }
+                    else { completion([], "VPlayer needs Photos access to delete videos. Turn it on in Settings › VPlayer › Photos.") }
+                }
+            }
+            return
+        }
+        completion([], "VPlayer needs full Photos access to delete videos. Turn it on in Settings › VPlayer › Photos (Full Access).")
+    }
+
     func asset(for url: URL) -> PHAsset? {
         guard let id = PhotoURL.id(of: url) else { return nil }
         return PHAsset.fetchAssets(withLocalIdentifiers: [id], options: nil).firstObject
@@ -159,7 +204,8 @@ final class PhotosLibrary: NSObject, ObservableObject, PHPhotoLibraryChangeObser
         guard let a = asset(for: url) else { completion(nil, "This video is no longer in your Photos library."); return nil }
         let o = PHVideoRequestOptions()
         o.isNetworkAccessAllowed = true
-        o.deliveryMode = .automatic
+        // Full-quality original (iCloud originals are downloaded), never the degraded fast/medium format.
+        o.deliveryMode = .highQualityFormat
         o.version = .current
         o.progressHandler = { p, _, _, _ in progress(p) }
         return PHImageManager.default().requestAVAsset(forVideo: a, options: o) { asset, _, info in

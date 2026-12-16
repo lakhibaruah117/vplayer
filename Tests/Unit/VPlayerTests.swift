@@ -717,3 +717,116 @@ final class BatchFixTests: XCTestCase {
         c.close(); w.isHidden = true
     }
 }
+
+// MARK: Permanent delete bookkeeping (Dec 2026)
+final class DeleteTests: XCTestCase {
+    func testDeletePlanSplitsBySource() {
+        let photo = PhotoURL.make(id: "ABC/L0/001", name: "IMG_1.MOV")
+        let file = URL(fileURLWithPath: "/tmp/a.mp4")
+        let web = URL(string: "https://example.com/v.mp4")!
+        let p = DeletePlan([photo, file, web])
+        XCTAssertEqual(p.photos, [photo])
+        XCTAssertEqual(p.files, [file])
+        XCTAssertEqual(p.unsupported, [web])
+        XCTAssertTrue(DeletePlan.canDelete(photo)); XCTAssertTrue(DeletePlan.canDelete(file)); XCTAssertFalse(DeletePlan.canDelete(web))
+        XCTAssertTrue(DeletePlan.message(for: [photo]).contains("Recently Deleted"))
+        XCTAssertTrue(DeletePlan.message(for: [photo]).contains("not just VPlayer"))
+        XCTAssertTrue(DeletePlan.message(for: [file, file]).contains("2 videos"))
+        XCTAssertFalse(DeletePlan.message(for: [file]).contains("Recently Deleted"))
+    }
+
+    func testPlayerQueueRemoval() {
+        let u = (0..<5).map { URL(fileURLWithPath: "/tmp/q\($0).mp4") }
+        // remove one before the current: index shifts down, current stays
+        var r = PlayerQueue.removing([u[1]], from: u, current: 3)
+        XCTAssertEqual(r.playlist, [u[0], u[2], u[3], u[4]]); XCTAssertEqual(r.index, 2); XCTAssertFalse(r.currentRemoved)
+        XCTAssertEqual(r.playlist[r.index], u[3])
+        // remove one after the current
+        r = PlayerQueue.removing([u[4]], from: u, current: 3)
+        XCTAssertEqual(r.index, 3); XCTAssertFalse(r.currentRemoved)
+        // remove the current one
+        r = PlayerQueue.removing([u[3]], from: u, current: 3)
+        XCTAssertTrue(r.currentRemoved)
+        // unrelated URL: unchanged
+        r = PlayerQueue.removing([URL(fileURLWithPath: "/tmp/other.mp4")], from: u, current: 2)
+        XCTAssertEqual(r.playlist, u); XCTAssertEqual(r.index, 2)
+    }
+
+    func testForgetDeletedCleansPlaylistsResumeAndLibrary() {
+        let lib = LibraryStore.shared
+        let photo = PhotoURL.make(id: "DEL-TEST/L0/001", name: "IMG_9.MOV")
+        let file = Paths.documents.appendingPathComponent("UnitDel/keep-ref.mp4")
+        let keep = URL(fileURLWithPath: "/tmp/keep-me.mp4")
+        PlaybackStore.shared.save(position: 30, duration: 100, for: photo)
+        PlaybackStore.shared.save(position: 40, duration: 100, for: file)
+        PlaybackStore.shared.save(position: 50, duration: 100, for: keep)
+        let pl = lib.createPlaylist("Del test", with: [photo, file, keep])
+        lib.allItems.append(MediaItem(url: photo, size: 1, date: Date(), dateAdded: Date(), duration: 10, source: .photos))
+        var gotNote = false
+        let obs = NotificationCenter.default.addObserver(forName: .vpMediaDeleted, object: nil, queue: nil) { n in
+            gotNote = (n.userInfo?["urls"] as? [URL])?.contains(photo) ?? false
+        }
+        defer { NotificationCenter.default.removeObserver(obs); lib.deletePlaylist(pl.id) }
+
+        lib.forgetDeleted([photo, file])
+
+        let p = lib.playlists.first { $0.id == pl.id }!
+        XCTAssertEqual(p.items, [PlaybackStore.key(keep)])
+        XCTAssertEqual(PlaybackStore.shared.position(photo), 0)
+        XCTAssertNil(PlaybackStore.shared.duration(file))
+        XCTAssertFalse(PlaybackStore.shared.hasRecord(photo))
+        XCTAssertFalse(PlaybackStore.shared.hasRecord(file))
+        XCTAssertEqual(PlaybackStore.shared.position(keep), 50, accuracy: 0.01)
+        XCTAssertFalse(PlaybackStore.shared.recentURLs().contains(photo))
+        XCTAssertNil(lib.item(for: photo))
+        XCTAssertTrue(gotNote)
+    }
+
+    func testDeleteFilesPermanentlyRemovesFileAndRecords() throws {
+        let lib = LibraryStore.shared
+        let dir = Paths.ensure(Paths.documents.appendingPathComponent("UnitDel", isDirectory: true))
+        let f = dir.appendingPathComponent("gone-\(UUID().uuidString.prefix(6)).mp4")
+        try Data(repeating: 1, count: 2048).write(to: f)
+        PlaybackStore.shared.save(position: 12, duration: 60, for: f)
+        let pl = lib.createPlaylist("File del", with: [f])
+        defer { lib.deletePlaylist(pl.id); try? FileManager.default.removeItem(at: dir) }
+
+        let r = lib.deleteFilesPermanently([f])
+        XCTAssertEqual(r.deleted, [f]); XCTAssertTrue(r.failed.isEmpty)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: f.path))
+        XCTAssertFalse(PlaybackStore.shared.hasRecord(f))
+        XCTAssertEqual(lib.playlists.first { $0.id == pl.id }?.items, [])
+    }
+
+    func testDeleteMissingFileCountsAsGone() {
+        let f = Paths.documents.appendingPathComponent("UnitDel/never-existed.mp4")
+        // a file that doesn't exist counts as gone (nothing to delete), never as an error
+        let r = LibraryStore.shared.deleteFilesPermanently([f])
+        XCTAssertEqual(r.deleted, [f])
+        XCTAssertTrue(r.failed.isEmpty)
+    }
+}
+
+// MARK: HDR (iPhone HLG video)
+final class HDRTests: XCTestCase {
+    func testHLGClipIsDetectedAndSDRCompositionIsBT709() async throws {
+        guard let url = Bundle.main.url(forResource: "hlg", withExtension: "mov") else { throw XCTSkip("no hlg.mov") }
+        let asset = AVURLAsset(url: url)
+        let isHDR = await HDRVideo.isHDR(asset)
+        XCTAssertTrue(isHDR, "10-bit HLG clip should report containsHDRVideo")
+        let comp = await HDRVideo.sdrComposition(for: asset)
+        XCTAssertNotNil(comp)
+        XCTAssertEqual(comp?.colorPrimaries, AVVideoColorPrimaries_ITU_R_709_2)
+        XCTAssertEqual(comp?.colorTransferFunction, AVVideoTransferFunction_ITU_R_709_2)
+        XCTAssertEqual(comp?.colorYCbCrMatrix, AVVideoYCbCrMatrix_ITU_R_709_2)
+    }
+    func testSDRClipIsNotHDR() async throws {
+        guard let url = Bundle.main.url(forResource: "sample", withExtension: "mp4") else { throw XCTSkip("no sample.mp4") }
+        let isHDR = await HDRVideo.isHDR(AVURLAsset(url: url))
+        XCTAssertFalse(isHDR)
+    }
+    func testHDRSettingDefaultsOn() {
+        UserDefaults.standard.removeObject(forKey: "set.hdrVideo")
+        XCTAssertTrue(AppSettings.shared.hdrVideo)
+    }
+}

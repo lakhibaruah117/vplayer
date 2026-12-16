@@ -259,6 +259,96 @@ final class LibraryStore: ObservableObject {
         }
         refresh()
     }
+    // MARK: Permanent delete (All Videos, Linked Files)
+    /// Permanently deletes videos: Photos assets via PhotoKit (one system prompt, Recently Deleted),
+    /// files via a coordinated delete. Network items are skipped. Completion on main with an error message, if any.
+    func deletePermanently(_ urls: [URL], completion: ((String?) -> Void)? = nil) {
+        let plan = DeletePlan(urls)
+        let fileResult = deleteFilesPermanently(plan.files)
+        var errors = fileResult.failed.map { "\($0.0.lastPathComponent): \($0.1)" }
+        if !plan.unsupported.isEmpty { errors.append("Network videos can't be deleted from VPlayer.") }
+        guard !plan.photos.isEmpty else {
+            completion?(errors.isEmpty ? nil : errors.joined(separator: "\n"))
+            return
+        }
+        PhotosLibrary.shared.deleteAssets(plan.photos) { [weak self] done, err in
+            guard let self else { return }
+            if !done.isEmpty {
+                PhotosLibrary.shared.drop(Set(done))
+                self.forgetDeleted(done)
+                PhotosLibrary.shared.reload()
+            }
+            if let err { errors.append(err) }
+            completion?(errors.isEmpty ? nil : errors.joined(separator: "\n"))
+        }
+    }
+
+    /// Deletes the actual files (linked folders/files, Downloads, Imported, app folders) with NSFileCoordinator,
+    /// inside security-scoped access. Bookkeeping is cleaned for every file that is gone. Synchronous.
+    @discardableResult
+    func deleteFilesPermanently(_ urls: [URL]) -> (deleted: [URL], failed: [(URL, String)]) {
+        var deleted: [URL] = [], failed: [(URL, String)] = []
+        for u in urls where u.isFileURL {
+            Thumbnails.shared.purge(u)
+            let access = u.startAccessingSecurityScopedResource()
+            defer { if access { u.stopAccessingSecurityScopedResource() } }
+            var coordErr: NSError?
+            var opErr: Error?
+            NSFileCoordinator(filePresenter: nil).coordinate(writingItemAt: u, options: .forDeleting, error: &coordErr) { target in
+                do { try FileManager.default.removeItem(at: target) } catch { opErr = error }
+            }
+            if !fm.fileExists(atPath: u.path) {
+                deleted.append(u)
+            } else {
+                let e = (opErr ?? coordErr) as NSError?
+                let readOnly = e?.code == NSFileWriteNoPermissionError || e?.code == NSFileWriteVolumeReadOnlyError || e?.code == 513
+                failed.append((u, readOnly ? "This location is read-only, so the file can't be deleted from VPlayer. Delete it in the Files app." : (e?.localizedDescription ?? "Couldn't delete the file.")))
+            }
+        }
+        if !deleted.isEmpty {
+            // a deleted linked file no longer needs its link
+            let gone = Set(deleted.map { $0.standardizedFileURL.path })
+            for lf in linkedFolders where lf.linksFile {
+                if let r = resolvedLinked[lf.id], gone.contains(r.standardizedFileURL.path) {
+                    r.stopAccessingSecurityScopedResource()
+                    resolvedLinked[lf.id] = nil
+                    linkedFolders.removeAll { $0.id == lf.id }
+                }
+            }
+            saveLinked()
+            forgetDeleted(deleted)
+            refresh()
+        }
+        return (deleted, failed)
+    }
+
+    /// Removes every trace of deleted videos: library lists, playlists, resume positions/history, thumbnails,
+    /// and tells the player (Up Next / now playing) via `.vpMediaDeleted`.
+    func forgetDeleted(_ urls: [URL]) {
+        guard !urls.isEmpty else { return }
+        let keys = Set(urls.map(PlaybackStore.key))
+        let ids = Set(urls.map { MediaItem(remote: $0).id })
+        PlaybackStore.shared.forget(keys: keys)
+        var changed = false
+        for i in playlists.indices {
+            let before = playlists[i].items.count
+            playlists[i].items.removeAll { keys.contains($0) }
+            if playlists[i].items.count != before { changed = true }
+        }
+        if changed { savePlaylists() }
+        urls.forEach { Thumbnails.shared.forget($0) }
+        fileItems.removeAll { ids.contains($0.id) }
+        allItems.removeAll { ids.contains($0.id) }
+        refreshToken = UUID()
+        NotificationCenter.default.post(name: .vpMediaDeleted, object: nil, userInfo: ["urls": urls])
+    }
+
+    /// Size of a linked file (from the library scan, else the file system).
+    func size(of url: URL) -> Int64 {
+        if let m = item(for: url), m.size > 0 { return m.size }
+        return Int64((try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
+    }
+
     func createFolder(named: String, in dir: URL) {
         Paths.ensure(Paths.unique(in: dir, name: named.isEmpty ? "New Folder" : named))
         refresh()
@@ -376,7 +466,7 @@ final class LibraryStore: ObservableObject {
         saveLinked()
     }
     private var pendingRemaps: [(String, String)] = []
-    private func saveLinked() {
+    func saveLinked() {
         if let d = try? JSONEncoder().encode(linkedFolders) { UserDefaults.standard.set(d, forKey: "vp.linked") }
     }
 
@@ -391,7 +481,7 @@ final class LibraryStore: ObservableObject {
             savePlaylists()
         }
     }
-    private func savePlaylists() {
+    func savePlaylists() {
         if let d = try? JSONEncoder().encode(playlists) { UserDefaults.standard.set(d, forKey: "vp.playlists") }
     }
     @discardableResult
@@ -435,5 +525,35 @@ final class LibraryStore: ObservableObject {
         let a = PlaybackStore.key(old), b = PlaybackStore.key(new)
         for i in playlists.indices { playlists[i].items = playlists[i].items.map { $0 == a ? b : $0 } }
         savePlaylists()
+    }
+}
+
+extension Notification.Name {
+    /// Posted after videos were permanently deleted. userInfo["urls"]: [URL]
+    static let vpMediaDeleted = Notification.Name("vpMediaDeleted")
+}
+
+/// Splits a delete request by where each video lives (unit-tested).
+struct DeletePlan: Equatable {
+    var photos: [URL] = []
+    var files: [URL] = []
+    var unsupported: [URL] = []   // network streams, Terabox links
+    init(_ urls: [URL]) {
+        for u in urls {
+            if u.isPhotoAsset { photos.append(u) }
+            else if u.isFileURL { files.append(u) }
+            else { unsupported.append(u) }
+        }
+    }
+    static func canDelete(_ url: URL) -> Bool { url.isPhotoAsset || url.isFileURL }
+
+    /// Confirmation text for the alert.
+    static func message(for urls: [URL]) -> String {
+        let p = DeletePlan(urls)
+        let n = p.photos.count + p.files.count
+        var s = n == 1 ? "This removes the video from your iPhone, not just VPlayer." : "This removes \(n) videos from your iPhone, not just VPlayer."
+        if !p.photos.isEmpty { s += " Photos keeps \(p.photos.count == 1 && n == 1 ? "it" : "Photos videos") in Recently Deleted for 30 days." }
+        if !p.files.isEmpty { s += p.photos.isEmpty ? " This can't be undone." : " Files are deleted for good." }
+        return s
     }
 }

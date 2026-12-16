@@ -23,6 +23,11 @@ final class Thumbnails: NSObject {
 
     private func cacheKey(_ url: URL) -> String { url.isPhotoAsset ? url.absoluteString : url.path }
     func forget(_ url: URL) { cache.removeObject(forKey: cacheKey(url) as NSString) }
+    /// Memory + disk thumbnail of a video that is about to be deleted (call before the file goes: the disk key uses its date).
+    func purge(_ url: URL) {
+        forget(url)
+        if url.isFileURL { try? FileManager.default.removeItem(at: file(for: url)) }
+    }
     func clearAll() {
         cache.removeAllObjects()
         try? FileManager.default.removeItem(at: Paths.caches)

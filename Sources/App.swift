@@ -63,6 +63,14 @@ enum TestSupport {
                 }
             }
         }
+        if ProcessInfo.processInfo.arguments.contains("-hdrSeed") {
+            // 10-bit HEVC HLG (BT.2020 / ARIB STD-B67) clip, like an iPhone camera video.
+            let hdr = Paths.ensure(Paths.documents.appendingPathComponent("HDRTest", isDirectory: true))
+            if let src = Bundle.main.url(forResource: "hlg", withExtension: "mov") {
+                let dst = hdr.appendingPathComponent("hlg.mov")
+                if !fm.fileExists(atPath: dst.path) { try? fm.copyItem(at: src, to: dst) }
+            }
+        }
         if ProcessInfo.processInfo.arguments.contains("-auditSeed") {
             // Mixed portrait / landscape / audio / UUID-named media for the layout-audit screenshots.
             let audit = Paths.ensure(Paths.documents.appendingPathComponent("Audit Mix", isDirectory: true))

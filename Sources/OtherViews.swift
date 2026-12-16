@@ -178,18 +178,23 @@ struct SourcesView: View {
                 } header: { Text("Linked folders") } footer: {
                     Text("Swipe or long-press to remove a link. Your files stay in Files. Pull down to rescan.")
                 }
-                if !library.linkedFileEntries.isEmpty {
-                    Section {
-                        ForEach(library.linkedFileEntries) { lf in
-                            if let u = library.url(for: lf) {
-                                Button { presenter.play([u], index: 0) } label: { Label(lf.name, systemImage: "doc") }
-                            } else {
-                                Label("\(lf.name) (unavailable)", systemImage: "exclamationmark.triangle").foregroundColor(.secondary)
-                            }
+                Section {
+                    NavigationLink(value: LinkedFilesRoute()) {
+                        HStack(spacing: 14) {
+                            Image(systemName: "doc.on.doc.fill").font(.title3).foregroundColor(.accentVP).frame(width: 40, height: 40)
+                                .background(Color.accentVP.opacity(0.14), in: RoundedRectangle(cornerRadius: 10))
+                            Text("Linked Files").font(.headline)
+                            Spacer()
+                            let n = library.linkedFileEntries.count
+                            Text(n == 0 ? "None" : (n == 1 ? "1 file" : "\(n) files"))
+                                .font(.caption.weight(.semibold)).foregroundColor(n == 0 ? .secondary : .black)
+                                .padding(.horizontal, 9).padding(.vertical, 4)
+                                .background(n == 0 ? Color.cardVP : Color.accentVP, in: Capsule())
+                                .accessibilityIdentifier("linkedFilesCount")
                         }
-                        .onDelete { idx in idx.map { library.linkedFileEntries[$0] }.forEach(library.removeLinked) }
-                    } header: { Text("Linked files") } footer: { Text("Swipe to remove from VPlayer. The file stays in Files.") }
-                }
+                    }
+                    .accessibilityIdentifier("linkedFilesButton")
+                } footer: { Text("Single files you added from Files. They play in place — no copy.") }
                 Section("Open in VPlayer") {
                     Text("In any app (Files, Telegram, Safari downloads, Terabox app), tap Share › VPlayer. Files from the Files app open in place; apps that only send a copy put it in Imported (see App storage in Library).").font(.footnote).foregroundColor(.secondary)
                 }
@@ -198,6 +203,7 @@ struct SourcesView: View {
             .refreshable { await library.rescan() }
             .linkFolderPicker(isPresented: $linkingFolder)
             .navigationDestination(for: FolderItem.self) { f in FolderBrowserView(dir: f.url) }
+            .navigationDestination(for: LinkedFilesRoute.self) { _ in LinkedFilesView() }
             .fileImporter(isPresented: $picking,
                           allowedContentTypes: pickMode == .linkFolder ? [.folder] : MediaFormats.importTypes + [.item],
                           allowsMultipleSelection: pickMode != .linkFolder) { r in
@@ -254,6 +260,100 @@ struct SourcesView: View {
             for u in urls { if let d = try? Paths.importCopy(u, to: Paths.imported), MediaFormats.isMedia(d) { out.append(d) } }
             DispatchQueue.main.async { busy = nil; lastAdded = out; library.refresh() }
         }
+    }
+}
+
+struct LinkedFilesRoute: Hashable {}
+
+/// Sources › Linked Files: the single files linked from Files, with play, remove-link and permanent delete.
+struct LinkedFilesView: View {
+    @EnvironmentObject var library: LibraryStore
+    @EnvironmentObject var presenter: PlayerPresenter
+    @State private var picking = false
+    @State private var addRequest: PlaylistAddRequest?
+    @State private var deleting: DeleteRequest?
+
+    struct Entry: Identifiable { let lf: LinkedFolder; let url: URL?; var id: UUID { lf.id } }
+    private var entries: [Entry] { library.linkedFileEntries.map { Entry(lf: $0, url: library.url(for: $0)) } }
+
+    var body: some View {
+        let list = entries
+        let playable = list.compactMap(\.url)
+        List {
+            if list.isEmpty {
+                VStack(spacing: 10) {
+                    Image(systemName: "doc.badge.plus").font(.largeTitle).foregroundColor(.secondary)
+                    Text("No linked files yet").font(.headline)
+                    Text("Tap “Add files” to pick videos from Files, iCloud Drive or a USB drive. They play in place — nothing is copied.")
+                        .font(.caption).foregroundColor(.secondary).multilineTextAlignment(.center)
+                    Button { picking = true } label: { Label("Add files", systemImage: "plus") }
+                        .buttonStyle(.borderedProminent).tint(.accentVP).font(.footnote)
+                }
+                .frame(maxWidth: .infinity).padding(.vertical, 30)
+                .listRowBackground(Color.clear)
+                .accessibilityElement(children: .contain)
+                .accessibilityIdentifier("linkedFilesEmpty")
+            }
+            ForEach(list) { e in
+                if let u = e.url {
+                    Button { presenter.play(playable, index: playable.firstIndex(of: u) ?? 0) } label: { row(e.lf, u) }
+                        .buttonStyle(.plain)
+                        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                            Button(role: .destructive) { deleting = DeleteRequest(urls: [u]) } label: { Label("Delete", systemImage: "trash") }
+                            Button { library.removeLinked(e.lf) } label: { Label("Remove from VPlayer", systemImage: "minus.circle") }.tint(.gray)
+                        }
+                        .contextMenu {
+                            Button { presenter.play(playable, index: playable.firstIndex(of: u) ?? 0) } label: { Label("Play", systemImage: "play.fill") }
+                            AddToPlaylistButton(urls: [u], request: $addRequest)
+                            ShareLink(item: u) { Label("Share", systemImage: "square.and.arrow.up") }
+                            Button { library.removeLinked(e.lf) } label: { Label("Remove from VPlayer (keeps the file)", systemImage: "minus.circle") }
+                            Button(role: .destructive) { deleting = DeleteRequest(urls: [u]) } label: { Label("Delete", systemImage: "trash") }
+                        }
+                        .accessibilityIdentifier("linked_\(u.lastPathComponent)")
+                } else {
+                    HStack {
+                        Label("\(e.lf.name) (unavailable)", systemImage: "exclamationmark.triangle").foregroundColor(.secondary)
+                        Spacer()
+                    }
+                    .swipeActions { Button { library.removeLinked(e.lf) } label: { Label("Remove from VPlayer", systemImage: "minus.circle") }.tint(.gray) }
+                }
+            }
+            if !list.isEmpty {
+                Text("Swipe left: Remove from VPlayer keeps the file in Files; Delete removes it from your iPhone.")
+                    .font(.caption).foregroundColor(.secondary).listRowBackground(Color.clear)
+            }
+        }
+        .navigationTitle("Linked Files")
+        .navigationBarTitleDisplayMode(.inline)
+        .refreshable { await library.rescan() }
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button { picking = true } label: { Label("Add files", systemImage: "plus") }.accessibilityIdentifier("linkedFilesAdd")
+            }
+        }
+        .playlistPicker($addRequest)
+        .deleteConfirmation($deleting)
+        .fileImporter(isPresented: $picking, allowedContentTypes: MediaFormats.importTypes + [.item], allowsMultipleSelection: true) { r in
+            guard case .success(let urls) = r else { return }
+            let subs = urls.filter(MediaFormats.isSubtitle)
+            for s in subs { _ = try? Paths.importCopy(s, to: Paths.imported) }
+            library.linkFiles(urls.filter { !MediaFormats.isSubtitle($0) })
+        }
+    }
+
+    private func row(_ lf: LinkedFolder, _ u: URL) -> some View {
+        HStack(spacing: 12) {
+            ThumbBox(url: u, duration: library.item(for: u)?.duration, cornerRadius: 8).frame(width: 112, height: 63)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(library.displayName(for: u)).font(.subheadline.weight(.semibold)).lineLimit(2).truncationMode(.middle).foregroundColor(.white)
+                let size = library.size(of: u)
+                Text([u.pathExtension.uppercased(), size > 0 ? Fmt.bytes(size) : nil].compactMap { $0 }.joined(separator: " · "))
+                    .font(.caption).foregroundColor(.secondary)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.vertical, 4)
+        .contentShape(Rectangle())
     }
 }
 
@@ -346,6 +446,14 @@ struct SettingsView: View {
                     Toggle("Auto Picture in Picture when leaving app", isOn: $s.autoPiP).accessibilityIdentifier("autoPiPToggle")
                     Toggle("Picture in Picture for MKV (VLC)", isOn: $s.vlcPiP).accessibilityIdentifier("vlcPiPToggle")
                     Toggle("Use AVPlayer for MP4/MOV (enables PiP)", isOn: $s.preferAVForNative)
+                }
+                Section {
+                    Picker("HDR video", selection: $s.hdrVideo) {
+                        Text("On").tag(true)
+                        Text("Off (SDR tone-mapped)").tag(false)
+                    }.accessibilityIdentifier("hdrVideoPicker")
+                } header: { Text("Video") } footer: {
+                    Text("iPhone camera videos are HDR. On shows them like the Photos app. Off converts them to standard range (dimmer, no bright highlights). Applies from the next video you open.")
                 }
                 Section {
                     Toggle("Swap swipe sides", isOn: $s.swapGestureSides).accessibilityIdentifier("swapGesturesToggle")

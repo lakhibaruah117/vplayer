@@ -246,6 +246,7 @@ struct AllVideosPage: View {
     @State private var selecting = false
     @State private var selection = Set<URL>()
     @State private var addRequest: PlaylistAddRequest?
+    @State private var deleting: DeleteRequest?
 
     init(route: AllVideosRoute) {
         self.route = route
@@ -273,10 +274,11 @@ struct AllVideosPage: View {
         .searchable(text: $search, prompt: "Search all videos")
         .refreshable { await library.rescan() }
         .playlistPicker($addRequest) { selection = []; selecting = false }
+        .deleteConfirmation($deleting) { selection = []; selecting = false }
         .toolbar {
             ToolbarItemGroup(placement: .topBarTrailing) {
                 Button { library.refreshAll() } label: { Image(systemName: "arrow.clockwise") }.accessibilityLabel("Refresh")
-                Button(selecting ? "Done" : "Select") { selecting.toggle(); selection = [] }
+                Button(selecting ? "Done" : "Select") { selecting.toggle(); selection = [] }.accessibilityIdentifier("allVideosSelect")
             }
         }
         .safeAreaInset(edge: .bottom) {
@@ -287,6 +289,7 @@ struct AllVideosPage: View {
                     Button { presenter.play(Array(selection), index: 0) } label: { Image(systemName: "play.fill") }.disabled(selection.isEmpty)
                     Button { addRequest = PlaylistAddRequest(urls: library.allItems.map(\.url).filter { selection.contains($0) }) } label: { Image(systemName: "text.badge.plus") }
                         .disabled(selection.isEmpty).accessibilityIdentifier("selectionAddToPlaylist").accessibilityLabel("Add to playlist")
+                    DeleteSelectionButton(selection: selection) { deleting = DeleteRequest(urls: library.allItems.map(\.url).filter { selection.contains($0) && DeletePlan.canDelete($0) }) }
                 }.font(.title3).padding(.horizontal, 20).padding(.vertical, 12).background(.bar)
             }
         }
