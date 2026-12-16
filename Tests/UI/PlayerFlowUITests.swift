@@ -4,7 +4,7 @@ import XCTest
 /// background → foreground, AVPlayer (MP4/MOV) and VLC (MKV).
 /// Flow folder (Name sort, A→Z): 0 a_clip.mp4 · 1 b_clip.mp4 · 2 c_clip.mkv · 3 d_clip.mov
 final class PlayerFlowUITests: VPUITestCase {
-    override var launchArgs: [String] { ["-uitest", "-reset", "-flowSeed", "-set.sort", "Name", "-set.sortAsc", "YES"] }
+    override var launchArgs: [String] { ["-uitest", "-reset", "-flowSeed", "-set.sort", "Name", "-set.sortAsc", "YES", "-set.autoNext", "NO"] }
 
     private func pos(_ d: String) -> Int { diagInt(d, "pos") }   // tenths of a second
 
@@ -23,6 +23,8 @@ final class PlayerFlowUITests: VPUITestCase {
         XCTAssertEqual(diagValue(d0, "engine"), "av", d0)
         XCTAssertEqual(diagInt(d0, "idx"), 1, d0)
         shot("P1_portrait")
+        // Work paused so the 45 s clip cannot end during the checks on a slow simulator (seek works paused too).
+        if app.buttons["bottomPlayPause"].label == "Pause" { app.buttons["bottomPlayPause"].tap() }
         // play / pause (panel below the video and the overlay button)
         assertPlayPauseResponds("bottom play/pause")
         ensureOverlay(fullscreen: false)
@@ -55,9 +57,7 @@ final class PlayerFlowUITests: VPUITestCase {
     func testPortraitMenuSheetsSpeedPiPAndMiniPlayer() {
         openVideo("a_clip.mp4", in: "Flow")
         // ⋯ menu
-        let more = app.buttons["playerMoreMenu"]
-        XCTAssertTrue(more.waitForExistence(timeout: 5))
-        more.tap()
+        tapMenu(app.buttons["playerMoreMenu"])
         XCTAssertTrue(app.buttons["Add to playlist…"].waitForExistence(timeout: 5), "⋯ menu did not open")
         shot("P3_more_menu")
         app.buttons["Playback settings"].tap()
@@ -77,7 +77,7 @@ final class PlayerFlowUITests: VPUITestCase {
         dismissSheet()
         // speed menu
         ensureOverlay(fullscreen: false)
-        app.buttons["speedMenu"].tap()
+        tapMenu(app.buttons["speedMenu"])
         let r15 = app.buttons["1.5x"]
         XCTAssertTrue(r15.waitForExistence(timeout: 5), "speed menu did not open")
         r15.tap()
@@ -126,7 +126,8 @@ final class PlayerFlowUITests: VPUITestCase {
             ensureOverlay(fullscreen: true)
             let e = app.buttons[id]
             XCTAssertTrue(e.exists, "\(id) missing in fullscreen")
-            XCTAssertTrue(e.isHittable, "\(id) not hittable in fullscreen (off screen?) frame=\(e.frame)")
+            assertOnScreen(e, "\(id) in fullscreen")
+            if id != "speedMenu" { XCTAssertTrue(e.isHittable, "\(id) not hittable in fullscreen frame=\(e.frame)") }
         }
         ensureOverlay(fullscreen: true)
         assertPlayPauseResponds("fullscreen play/pause", button: "playerPlayPause")
@@ -150,7 +151,7 @@ final class PlayerFlowUITests: VPUITestCase {
         XCTAssertTrue(app.navigationBars["Up next"].waitForExistence(timeout: 6), "fullscreen Up Next sheet did not open")
         dismissSheet()
         ensureOverlay(fullscreen: true)
-        app.buttons["speedMenu"].tap()
+        tapMenu(app.buttons["speedMenu"])
         XCTAssertTrue(app.buttons["2x"].waitForExistence(timeout: 5), "fullscreen speed menu did not open")
         app.buttons["2x"].tap()
         XCTAssertEqual(diagValue(waitDiag(timeout: 8) { self.diagValue($0, "rate") == "2" }, "rate"), "2")

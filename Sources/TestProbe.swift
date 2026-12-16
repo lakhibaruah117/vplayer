@@ -1,4 +1,6 @@
 import UIKit
+import Darwin
+import MachO
 
 /// UI-test-only health probe (launched with `-uitest`). Never active in normal use.
 ///
@@ -22,6 +24,7 @@ enum TestProbe {
 
     private static var window: UIWindow?
     private static var label: UILabel?
+    private static var stallLabel: UILabel?
     private static var timer: Timer?
 
     /// Call on the main thread once a window scene exists.
@@ -41,12 +44,21 @@ enum TestProbe {
         w.isUserInteractionEnabled = false
         w.backgroundColor = .clear
         let l = UILabel(frame: CGRect(x: 0, y: 0, width: 160, height: 8))
-        l.font = .systemFont(ofSize: 4)
+        l.frame = CGRect(x: 0, y: 0, width: 160, height: 4)
+        l.font = .systemFont(ofSize: 3)
         l.textColor = UIColor.white.withAlphaComponent(0.25)
         l.isAccessibilityElement = true
         l.accessibilityIdentifier = "testProbe"
         l.accessibilityTraits = .staticText
         w.addSubview(l)
+        let l2 = UILabel(frame: CGRect(x: 0, y: 4, width: 160, height: 4))
+        l2.font = .systemFont(ofSize: 2)
+        l2.textColor = UIColor.white.withAlphaComponent(0.2)
+        l2.isAccessibilityElement = true
+        l2.accessibilityIdentifier = "testProbeStalls"
+        l2.accessibilityTraits = .staticText
+        w.addSubview(l2)
+        stallLabel = l2
         w.isHidden = false
         window = w
         label = l
@@ -64,6 +76,8 @@ enum TestProbe {
         let s = summary
         label?.text = s
         label?.accessibilityLabel = s
+        let st = MainThreadWatchdog.shared.stalls.joined(separator: " ### ")
+        stallLabel?.accessibilityLabel = st.isEmpty ? "none" : st
     }
 }
 
@@ -72,6 +86,55 @@ private final class PassthroughWindow: UIWindow {
 }
 
 /// Counts main-thread stalls longer than `threshold` seconds (UI-test builds only).
+
+// MARK: Main-thread stack sampling (UI tests only)
+// When the main thread has not answered the watchdog for 1.5 s, the watchdog sends SIGUSR1 to it; the handler
+// (running ON the main thread) records its backtrace into a preallocated buffer. The watchdog then symbolises it,
+// so a stall in CI shows exactly which code held the main thread.
+private let vpSampleCapacity: Int32 = 48
+private let vpSampleBuffer = UnsafeMutablePointer<UnsafeMutableRawPointer?>.allocate(capacity: 48)
+private let vpSampleCount = UnsafeMutablePointer<Int32>.allocate(capacity: 1)
+private func vpSampleHandler(_ sig: Int32) {
+    vpSampleCount.pointee = backtrace(vpSampleBuffer, vpSampleCapacity)
+}
+
+enum StackSampler {
+    private static var mainThread: pthread_t?
+    static func installOnMain() {
+        guard mainThread == nil else { return }
+        vpSampleCount.pointee = 0
+        _ = vpSampleBuffer   // initialise the globals before any signal can arrive
+        mainThread = pthread_self()
+        signal(SIGUSR1, vpSampleHandler)
+    }
+    /// Symbolised main-thread stack right now ("" if not available). Call from the watchdog thread.
+    static func sampleMain() -> String {
+        guard let t = mainThread else { return "" }
+        vpSampleCount.pointee = 0
+        pthread_kill(t, SIGUSR1)
+        var waited = 0
+        while vpSampleCount.pointee == 0 && waited < 50 { usleep(10_000); waited += 1 }
+        let n = Int(vpSampleCount.pointee)
+        guard n > 0 else { return "(no sample)" }
+        var frames: [String] = []
+        for i in 0..<n {
+            guard let a = vpSampleBuffer[i] else { continue }
+            var info = Dl_info()
+            if dladdr(a, &info) != 0 {
+                let image = info.dli_fname.map { (String(cString: $0) as NSString).lastPathComponent } ?? "?"
+                let sym = info.dli_sname.map { String(cString: $0) } ?? "?"
+                let off = info.dli_fbase.map { UInt(bitPattern: a) - UInt(bitPattern: $0) } ?? 0
+                frames.append("\(image)+0x\(String(off, radix: 16)) \(sym)")
+            } else {
+                frames.append("0x\(String(UInt(bitPattern: a), radix: 16))")
+            }
+        }
+        // drop the signal-handler frames at the top
+        if let k = frames.firstIndex(where: { $0.contains("_sigtramp") }) { frames.removeFirst(k + 1) }
+        return frames.prefix(40).joined(separator: " | ")
+    }
+}
+
 final class MainThreadWatchdog {
     static let shared = MainThreadWatchdog()
     let threshold: CFTimeInterval = 2.0
@@ -83,6 +146,11 @@ final class MainThreadWatchdog {
     private var graceUntil: CFAbsoluteTime = 0
     private var _hangs = 0
     private var _maxHang: CFTimeInterval = 0
+    private var sampledThisPing = false
+    private var launchTime = CFAbsoluteTimeGetCurrent()
+    /// Up to 6 stalls: "at=<s since launch> stack=<frames>".
+    private var _stalls: [String] = []
+    var stalls: [String] { lock.lock(); defer { lock.unlock() }; return _stalls }
 
     var hangCount: Int { lock.lock(); defer { lock.unlock() }; return _hangs }
     var maxHang: CFTimeInterval { lock.lock(); defer { lock.unlock() }; return _maxHang }
@@ -92,7 +160,9 @@ final class MainThreadWatchdog {
         guard !started else { lock.unlock(); return }
         started = true
         graceUntil = CFAbsoluteTimeGetCurrent() + 8   // ignore launch
+        launchTime = CFAbsoluteTimeGetCurrent()
         lock.unlock()
+        StackSampler.installOnMain()
         let nc = NotificationCenter.default
         nc.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: nil) { [weak self] _ in self?.setPaused(true) }
         nc.addObserver(forName: UIApplication.willEnterForegroundNotification, object: nil, queue: nil) { [weak self] _ in self?.setPaused(false) }
@@ -124,11 +194,19 @@ final class MainThreadWatchdog {
                 let waited = now - sent
                 if waited > threshold && !countedThisPing { _hangs += 1; countedThisPing = true }
                 if countedThisPing { _maxHang = max(_maxHang, waited) }
+                let wantSample = waited > 1.8 && !sampledThisPing && _stalls.count < 6
+                if wantSample { sampledThisPing = true }
+                let at = sent - launchTime
                 lock.unlock()
+                if wantSample {
+                    let st = StackSampler.sampleMain()
+                    lock.lock(); _stalls.append("at=\(String(format: "%.1f", at))s stack=\(st)"); lock.unlock()
+                }
                 continue
             }
             pingSent = now
             countedThisPing = false
+            sampledThisPing = false
             lock.unlock()
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }

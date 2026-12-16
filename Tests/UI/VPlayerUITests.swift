@@ -192,7 +192,7 @@ final class VPlayerUITests: VPUITestCase {
             // player
             if tapIf(app.buttons["media_portrait.mp4"]) {
                 sleep(4); shot("A14_player_portrait_video")
-                if tapIf(app.buttons["playerMoreMenu"], 3) { sleep(1); shot("A15_player_more_menu")
+                if app.buttons["playerMoreMenu"].waitForExistence(timeout: 3) { tapMenu(app.buttons["playerMoreMenu"]); sleep(1); shot("A15_player_more_menu")
                     if tapIf(app.buttons["Add to playlist…"], 2) { sleep(2); shot("A16_player_add_to_playlist"); if app.buttons["Cancel"].exists { app.buttons["Cancel"].tap() } }
                     else { app.tap() }
                 }

@@ -24,7 +24,7 @@ final class LibraryFlowUITests: VPUITestCase {
         XCTAssertTrue(app.staticTexts["2 VIDEOS"].waitForExistence(timeout: 5) || app.staticTexts["2 videos"].exists, "2 videos not added")
         // add a third from the player's ⋯ menu
         openVideo("sample.mkv", in: "Samples", waitForVideo: false)
-        app.buttons["playerMoreMenu"].tap()
+        tapMenu(app.buttons["playerMoreMenu"])
         XCTAssertTrue(app.buttons["Add to playlist…"].waitForExistence(timeout: 5))
         app.buttons["Add to playlist…"].tap()
         let pick = app.buttons["pickPlaylist_Mix"]
@@ -95,7 +95,7 @@ final class LibraryFlowUITests: VPUITestCase {
     // MARK: Folders
     func testFoldersCreateMoveRename() {
         openFolder("Samples")
-        app.buttons["folderOptions"].tap()
+        tapMenu(app.buttons["folderOptions"])
         let nf = app.buttons["newFolderMenuItem"]
         XCTAssertTrue(nf.waitForExistence(timeout: 5), "New folder missing")
         nf.tap()
@@ -174,7 +174,7 @@ final class LibraryFlowUITests: VPUITestCase {
         tab("Settings")
         let picker = app.buttons["hdrVideoPicker"]
         XCTAssertTrue(picker.waitForExistence(timeout: 5), "HDR picker missing")
-        picker.tap()
+        tapMenu(picker)
         let choice = app.buttons[on ? "On" : "Off (SDR tone-mapped)"].firstMatch
         XCTAssertTrue(choice.waitForExistence(timeout: 5), "HDR choices missing")
         choice.tap()

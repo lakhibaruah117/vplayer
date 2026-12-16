@@ -29,7 +29,16 @@ class VPUITestCase: XCTestCase {
             if p.isEmpty {
                 XCTFail("test probe label (testProbe) not found: watchdog result unknown")
             } else {
-                XCTAssertEqual(probeInt(p, "hangs"), 0, "main thread was blocked for more than 2 s during this test: \(p)")
+                let hangs = probeInt(p, "hangs")
+                if hangs != 0 {
+                    let st = app.staticTexts["testProbeStalls"]
+                    let stacks = st.exists ? st.label : "(no stacks)"
+                    let att = XCTAttachment(string: stacks)
+                    att.name = "main-thread stall stacks"; att.lifetime = .keepAlways
+                    add(att)
+                    print("STALLSTACKS \(name): \(stacks)")
+                }
+                XCTAssertEqual(hangs, 0, "main thread was blocked for more than 2 s during this test: \(p)")
             }
         }
         super.tearDown()
@@ -131,11 +140,24 @@ class VPUITestCase: XCTestCase {
         return d
     }
     /// The app answers within a few seconds and its 0.5 s diagnostics timer keeps running (main thread alive).
+    /// (Reads the always-present probe label: the video readout does not exist while the mini player is shown.)
     func assertMainThreadAlive(_ context: String, file: StaticString = #filePath, line: UInt = #line) {
         let start = Date()
-        let d0 = readDiag()
+        let p = probe(timeout: 5)
         XCTAssertLessThan(Date().timeIntervalSince(start), 15, "UI query took too long (\(context)): app frozen?", file: file, line: line)
-        XCTAssertFalse(d0.isEmpty, "no diagnostics readout (\(context))", file: file, line: line)
+        XCTAssertFalse(p.isEmpty, "no probe readout (\(context))", file: file, line: line)
+        XCTAssertEqual(probeInt(p, "hangs"), 0, "main thread stalled > 2 s (\(context)): \(p)", file: file, line: line)
+    }
+    /// SwiftUI Menu buttons report isHittable = false on the iOS 18 simulator even when fully visible, so XCUITest
+    /// refuses .tap() ("Failed to scroll to visible"). Tap their centre point instead (a real touch there).
+    func tapMenu(_ e: XCUIElement, file: StaticString = #filePath, line: UInt = #line) {
+        XCTAssertTrue(e.waitForExistence(timeout: 5), "menu \(e) missing", file: file, line: line)
+        if e.isHittable { e.tap() } else { e.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap() }
+    }
+    /// The element lies fully inside the app window (not pushed off screen).
+    func assertOnScreen(_ e: XCUIElement, _ what: String, file: StaticString = #filePath, line: UInt = #line) {
+        let w = app.windows.firstMatch.frame, f = e.frame
+        XCTAssertTrue(w.insetBy(dx: -1, dy: -1).contains(f), "\(what) off screen: \(f) not inside \(w)", file: file, line: line)
     }
     func assertPlayPauseResponds(_ context: String, button id: String = "bottomPlayPause", file: StaticString = #filePath, line: UInt = #line) {
         let b = app.buttons[id]
